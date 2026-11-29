@@ -251,6 +251,11 @@ class AccountManager:
             logger.info("account %s connected", account_id)
             return True
         except Exception as exc:  # noqa: BLE001
+            # The runtime is registered before the final database update.  If
+            # that update fails, do not leave a half-connected client behind.
+            async with self._lock:
+                if self._runtimes.get(account_id) is client:
+                    self._runtimes.pop(account_id, None)
             try:
                 await client.disconnect()
             except Exception:  # noqa: BLE001

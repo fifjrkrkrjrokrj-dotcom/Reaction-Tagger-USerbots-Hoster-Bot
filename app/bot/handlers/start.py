@@ -60,7 +60,9 @@ async def cmd_cancel(message: Message, state: FSMContext, ctx: AppContext) -> No
 
 @router.callback_query(F.data == "menu:home")
 async def menu_home(callback: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    owner_id = int(callback.from_user.id)
+    await ctx.auth.cancel_all(owner_id, reason="NAVIGATION")
     await state.clear()
-    text, keyboard = await main_view(ctx, int(callback.from_user.id))
+    text, keyboard = await main_view(ctx, owner_id)
     await edit_or_send(callback.message, text, keyboard)
     await safe_answer(callback)

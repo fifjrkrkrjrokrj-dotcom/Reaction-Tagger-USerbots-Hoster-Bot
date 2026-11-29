@@ -50,6 +50,9 @@ async def show_accounts(callback: CallbackQuery, ctx: AppContext) -> None:
 
 @router.callback_query(F.data == "acc:add")
 async def show_add_menu(callback: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    # Navigating back to the add menu abandons any half-finished login so its
+    # Telethon client cannot stay connected until the timeout.
+    await ctx.auth.cancel_all(int(callback.from_user.id), reason="NAVIGATION")
     await state.clear()
     await edit_or_send(callback.message, texts.add_account_text(), keyboards.add_account_menu())
     await safe_answer(callback)

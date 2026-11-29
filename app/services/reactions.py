@@ -6,6 +6,7 @@ import asyncio
 import logging
 import random
 import re
+import time
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from telethon import events
@@ -56,6 +57,15 @@ class ReactionManager:
     def __init__(self, repos: Repositories, accounts: AccountManager) -> None:
         self._repos = repos
         self._accounts = accounts
+        # Per-account throttling and per-chat "one reaction per sender per cycle"
+        # tracking.  This maximises the number of distinct users that get a
+        # reaction while keeping the request rate low enough to avoid FloodWait.
+        self._min_interval = 6.0
+        self._cycle_seconds = 3600.0
+        self._max_cycle_users = 5000
+        self._reacted_users: dict[str, set[int]] = {}
+        self._cycle_started: dict[str, float] = {}
+        self._last_reaction_at: dict[str, float] = {}
 
     async def settings(self, owner_id: int, group_id: str) -> Dict[str, Any]:
         doc = await self._repos.reaction_settings.get(owner_id, group_id)
@@ -174,6 +184,7 @@ class ReactionManager:
         chat_id: int,
         message_id: int,
         peer: Any = None,
+        sender_id: Optional[int] = None,
     ) -> bool:
         # Auto-react mode: every group/channel the account can see is eligible.
         # No manual group registration or account assignment is required.
@@ -181,6 +192,33 @@ class ReactionManager:
         if account is None or not account.get("enabled", True):
             return False
         owner_id = int(account["owner_id"])
+
+        # Distinct-user coverage: react to a sender at most once per cycle.
+        # This spreads reactions across as many users as possible instead of
+        # hammering the same person, which is what triggers FloodWait.
+        cycle_key = f"{account_id}:{chat_id}"
+        now = time.monotonic()
+        started = self._cycle_started.get(cycle_key, 0.0)
+        if started and (now - started) >= self._cycle_seconds:
+            self._reacted_users.pop(cycle_key, None)
+            self._cycle_started.pop(cycle_key, None)
+            started = 0.0
+        reacted = self._reacted_users.setdefault(cycle_key, set())
+        if not started:
+            self._cycle_started[cycle_key] = now
+        if sender_id is not None:
+            if sender_id in reacted:
+                return False
+            if len(reacted) >= self._max_cycle_users:
+                reacted.clear()
+                self._cycle_started[cycle_key] = now
+
+        # Per-account throttling: never react faster than _min_interval.
+        last_at = self._last_reaction_at.get(account_id, 0.0)
+        wait_for = self._min_interval - (now - last_at)
+        if wait_for > 0:
+            await asyncio.sleep(wait_for)
+        now = time.monotonic()
 
         settings = await self.settings(owner_id, str(chat_id))
         if not settings.get("enabled", True):
@@ -195,15 +233,22 @@ class ReactionManager:
         delay = float(settings.get("delay_seconds", 0) or 0)
         if delay > 0:
             await asyncio.sleep(min(delay, 60.0))
-        # Small jitter keeps 15+ accounts from hammering Telegram at the
-        # exact same instant, which otherwise causes FloodWait for some of them.
         await asyncio.sleep(random.uniform(0.0, 0.12))
+
+        # Mark this sender as covered and update the throttle timestamp *before*
+        # the network call, so concurrent messages do not bypass the limits.
+        if sender_id is not None:
+            reacted.add(sender_id)
+        self._last_reaction_at[account_id] = time.monotonic()
 
         emojis = list(settings.get("emojis") or DEFAULT_REACTION_EMOJIS)
         emoji = random.choice(emojis)
         try:
             await client.send_reaction(peer, int(chat_id), int(message_id), emoji)
         except FloodWaitError as exc:
+            # Allow this sender to be retried later.
+            if sender_id is not None:
+                reacted.discard(sender_id)
             self._record(
                 owner_id,
                 account_id,
@@ -337,12 +382,16 @@ class ReactionEngine:
                 message = getattr(event, "message", None)
                 if message is None or not getattr(message, "id", None):
                     return
+                sender_id = getattr(event, "sender_id", None)
+                if sender_id is None and getattr(event, "message", None) is not None:
+                    sender_id = getattr(event.message, "sender_id", None)
                 asyncio.create_task(
                     self._manager.handle_message(
                         account_id,
                         int(chat_id),
                         int(message.id),
                         getattr(event, "input_chat", None),
+                        sender_id,
                     )
                 )
             except Exception as exc:  # noqa: BLE001 - never break the client loop

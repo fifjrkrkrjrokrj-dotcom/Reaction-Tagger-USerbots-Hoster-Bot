@@ -20,6 +20,7 @@ from app.bot.handlers.utils import (
     accounts_view,
     delete_silently,
     edit_or_send,
+    refresh_engine,
     safe_answer,
     send_error,
 )
@@ -82,7 +83,7 @@ async def reconnect_account(callback: CallbackQuery, ctx: AppContext) -> None:
         await safe_answer(callback, "Account not found.", alert=True)
         return
     ok = await ctx.accounts.connect_account(account)
-    await ctx.engine.refresh()
+    await refresh_engine(ctx)
     fresh = await ctx.accounts.get_account(owner_id, account_id)
     if fresh is not None:
         await edit_or_send(
@@ -117,7 +118,7 @@ async def delete_account(callback: CallbackQuery, ctx: AppContext) -> None:
     owner_id = int(callback.from_user.id)
     account_id = callback.data.split(":", 2)[2]
     deleted = await ctx.accounts.delete_account(owner_id, account_id)
-    await ctx.engine.refresh()
+    await refresh_engine(ctx)
     text, keyboard = await accounts_view(ctx, owner_id)
     await edit_or_send(callback.message, text, keyboard)
     await safe_answer(callback, "Account removed." if deleted else "Account not found.")
@@ -128,6 +129,7 @@ async def delete_account(callback: CallbackQuery, ctx: AppContext) -> None:
 # ---------------------------------------------------------------------------
 @router.callback_query(F.data == "acc:session")
 async def ask_session_file(callback: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    await ctx.auth.cancel_all(int(callback.from_user.id), reason="NAVIGATION")
     await state.clear()
     await state.set_state(SessionUpload.file)
     await edit_or_send(
@@ -186,7 +188,7 @@ async def upload_session_file(
             AuthMethod.SESSION,
             source=candidate.name,
         )
-        await ctx.engine.refresh()
+        await refresh_engine(ctx)
         await state.clear()
         await message.answer(
             texts.success_text(account),
@@ -244,6 +246,7 @@ async def session_upload_wrong_input(message: Message, ctx: AppContext) -> None:
 # ---------------------------------------------------------------------------
 @router.callback_query(F.data == "acc:zip")
 async def ask_zip_file(callback: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    await ctx.auth.cancel_all(int(callback.from_user.id), reason="NAVIGATION")
     await state.clear()
     await state.set_state(ZipUpload.file)
     await edit_or_send(
@@ -310,7 +313,7 @@ async def upload_zip_file(message: Message, state: FSMContext, ctx: AppContext) 
                 logger.warning("zip session failed: %s", type(exc).__name__)
                 failed.append(f"{candidate.name}: could not be verified")
 
-        await ctx.engine.refresh()
+        await refresh_engine(ctx)
         await state.clear()
 
         if len(successes) == 1 and not failed and not skipped:

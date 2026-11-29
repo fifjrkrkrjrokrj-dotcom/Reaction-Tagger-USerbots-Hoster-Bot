@@ -17,6 +17,7 @@ from app.bot import keyboards, texts
 from app.bot.handlers.utils import (
     delete_silently,
     edit_or_send,
+    refresh_engine,
     safe_answer,
     send_error,
 )
@@ -155,12 +156,19 @@ async def restore_document(message: Message, state: FSMContext, ctx: AppContext)
         counts = await ctx.backup.restore(raw, owner_id=owner_id)
         await state.clear()
         await message.answer(texts.restore_result_text(counts))
-        await ctx.accounts.connect_all()
-        await ctx.engine.refresh()
-        await message.answer(
-            "🔌 Account reconnection finished. Open <b>ACCOUNTS</b> to check status.",
-            reply_markup=keyboards.main_menu(),
-        )
+        try:
+            await ctx.accounts.connect_all()
+            await refresh_engine(ctx)
+            reconnect_note = (
+                "🔌 Account reconnection finished. Open <b>ACCOUNTS</b> to check status."
+            )
+        except Exception as exc:  # noqa: BLE001 - restore already succeeded
+            logger.warning("post-restore reconnect failed: %s", type(exc).__name__)
+            reconnect_note = (
+                "🔌 Restore completed, but account reconnection is still pending. "
+                "Open <b>ACCOUNTS</b> and reconnect if needed."
+            )
+        await message.answer(reconnect_note, reply_markup=keyboards.main_menu())
     except BackupError as exc:
         await send_error(
             message, "Restore failed", str(exc), keyboards.restore_prompt()

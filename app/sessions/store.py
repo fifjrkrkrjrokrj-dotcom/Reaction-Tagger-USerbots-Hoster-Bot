@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from app.core.crypto import SessionCipher, SessionDecryptError
+from app.core.crypto import SessionCipher
 from app.db.repositories import SessionsRepo
 
 logger = logging.getLogger(__name__)
@@ -60,7 +60,7 @@ class SessionStore:
             return self._cipher.decrypt(
                 ciphertext, owner_id=owner_id, account_id=account_id
             )
-        except SessionDecryptError as exc:
+        except Exception as exc:  # noqa: BLE001 - corrupted data or wrong key
             logger.error(
                 "session for account %s cannot be decrypted (%s)",
                 account_id,

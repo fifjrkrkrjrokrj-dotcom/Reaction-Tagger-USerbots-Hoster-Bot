@@ -14,10 +14,9 @@ router = Router(name="start")
 
 
 async def _cancel_pending(state: FSMContext, ctx: AppContext, owner_id: int) -> None:
-    data = await state.get_data()
-    login_id = data.get("login_id")
-    if login_id:
-        await ctx.auth.cancel(owner_id, str(login_id), reason="USER_CANCELLED")
+    # Cancel every pending login for this owner, even if the FSM data was lost
+    # between receiving the code and the next update.
+    await ctx.auth.cancel_all(owner_id, reason="USER_CANCELLED")
     await state.clear()
 
 

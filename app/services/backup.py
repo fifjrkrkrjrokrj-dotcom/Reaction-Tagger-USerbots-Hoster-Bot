@@ -113,9 +113,15 @@ class BackupService:
                 doc_id = doc.get("_id")
                 if not isinstance(doc_id, (str, int)):
                     continue
-                if "owner_id" in doc and int(doc["owner_id"]) != int(owner_id):
-                    # Never let a backup from another owner overwrite this one.
-                    continue
+                if "owner_id" in doc:
+                    try:
+                        doc_owner = int(doc["owner_id"])
+                    except (TypeError, ValueError):
+                        logger.warning("skipping %s document with invalid owner_id", name)
+                        continue
+                    if doc_owner != int(owner_id):
+                        # Never let a backup from another owner overwrite this one.
+                        continue
                 try:
                     await self._repos.db[name].replace_one(
                         {"_id": doc_id}, doc, upsert=True

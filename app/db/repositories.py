@@ -139,7 +139,7 @@ class AccountsRepo:
         connected: bool = False,
     ) -> None:
         fields: Dict[str, Any] = {
-            "status": AccountStatus(status).value if not isinstance(status, str) else status,
+            "status": AccountStatus(status).value,
             "updated_at": iso_now(),
         }
         if connected:

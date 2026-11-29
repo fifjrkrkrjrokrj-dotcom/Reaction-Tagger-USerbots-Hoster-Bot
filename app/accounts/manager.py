@@ -208,6 +208,18 @@ class AccountManager:
                 owner_id, "account_session_error", f"{account_id}: decrypt failed"
             )
             return False
+        except Exception as exc:  # noqa: BLE001 - DB/decryption failure
+            logger.error(
+                "could not load session for account %s: %s",
+                account_id,
+                safe_exception(exc),
+            )
+            await self._repos.accounts.update_status(
+                account_id,
+                AccountStatus.ERROR,
+                last_error="Could not read the encrypted session from MongoDB.",
+            )
+            return False
 
         if not session_string:
             await self._repos.accounts.update_status(
@@ -281,7 +293,15 @@ class AccountManager:
 
         async def worker(account: Dict[str, Any]) -> None:
             async with semaphore:
-                ok = await self.connect_account(account)
+                try:
+                    ok = await self.connect_account(account)
+                except Exception as exc:  # noqa: BLE001 - one bad account must not stop the rest
+                    logger.error(
+                        "account restore crashed for %s: %s",
+                        account.get("_id"),
+                        safe_exception(exc),
+                    )
+                    ok = False
                 if ok:
                     results["online"] += 1
                 else:

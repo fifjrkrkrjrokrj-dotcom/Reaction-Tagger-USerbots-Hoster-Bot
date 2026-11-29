@@ -15,6 +15,7 @@ from app.bot.handlers.utils import (
     accounts_view,
     delete_silently,
     edit_or_send,
+    refresh_engine,
     safe_answer,
     send_error,
 )
@@ -45,7 +46,7 @@ async def _show_success(
     message: Message, state: FSMContext, ctx: AppContext, result: AuthResult
 ) -> None:
     await state.clear()
-    await ctx.engine.refresh()
+    await refresh_engine(ctx)
     account = result.account
     if not account:
         await message.answer(

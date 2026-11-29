@@ -14,6 +14,7 @@ from app.bot import keyboards, texts
 from app.bot.handlers.utils import (
     delete_silently,
     edit_or_send,
+    refresh_engine,
     safe_answer,
     send_error,
 )
@@ -90,7 +91,7 @@ async def receive_group(message: Message, state: FSMContext, ctx: AppContext) ->
 
     await delete_silently(message)
     await state.clear()
-    await ctx.engine.refresh()
+    await refresh_engine(ctx)
     view = await group_view(ctx, owner_id, str(group["_id"]))
     if view:
         _, text, keyboard = view
@@ -121,7 +122,7 @@ async def assign_all(callback: CallbackQuery, ctx: AppContext) -> None:
         logger.warning("assign all failed: %s", type(exc).__name__)
         await safe_answer(callback, "Could not assign accounts.", alert=True)
         return
-    await ctx.engine.refresh()
+    await refresh_engine(ctx)
     view = await group_view(ctx, owner_id, group_id)
     if view:
         _, text, keyboard = view
@@ -150,7 +151,7 @@ async def delete_group(callback: CallbackQuery, ctx: AppContext) -> None:
     owner_id = int(callback.from_user.id)
     group_id = callback.data.split(":", 2)[2]
     deleted = await ctx.groups.remove(owner_id, group_id)
-    await ctx.engine.refresh()
+    await refresh_engine(ctx)
     groups = await ctx.groups.list(owner_id)
     await edit_or_send(
         callback.message, texts.groups_text(groups), keyboards.groups_menu(groups)

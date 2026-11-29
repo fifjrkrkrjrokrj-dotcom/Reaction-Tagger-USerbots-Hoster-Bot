@@ -129,6 +129,9 @@ async def receive_probability(message: Message, state: FSMContext, ctx: AppConte
     owner_id = int(message.from_user.id)
     data = await state.get_data()
     group_id = str(data.get("group_id") or "")
+    if not group_id:
+        await state.clear()
+        return
     raw = (message.text or "").strip().replace("%", "")
     try:
         value = float(raw)
@@ -176,6 +179,9 @@ async def receive_delay(message: Message, state: FSMContext, ctx: AppContext) ->
     owner_id = int(message.from_user.id)
     data = await state.get_data()
     group_id = str(data.get("group_id") or "")
+    if not group_id:
+        await state.clear()
+        return
     try:
         delay = float((message.text or "").strip())
         if not 0.0 <= delay <= 60.0:

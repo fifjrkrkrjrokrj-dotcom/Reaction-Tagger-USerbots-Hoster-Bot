@@ -36,7 +36,7 @@ class SessionImportError(ValueError):
 @dataclass
 class ImportCandidate:
     name: str
-    session_string: str
+    session_string: str = field(repr=False)
     source: str
 
 

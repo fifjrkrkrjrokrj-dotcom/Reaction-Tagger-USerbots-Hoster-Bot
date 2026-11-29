@@ -94,7 +94,7 @@ app/
                           stats, database, fallback
     middlewares/owner.py  owner-only + private-chat guard
     filters/owner.py      defence-in-depth router filter
-tests/                    90 offline tests
+tests/                    92 offline tests
 scripts/                  key generation and index initialisation
 ```
 
@@ -499,6 +499,7 @@ Covered areas:
 - FSM state/data/expiry/isolation
 - strict configuration validation
 - phone/token redaction
+- secret-bearing dataclasses never expose sessions/hashes through `repr()`
 
 ---
 

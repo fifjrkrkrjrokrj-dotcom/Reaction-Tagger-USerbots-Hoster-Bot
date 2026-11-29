@@ -56,6 +56,14 @@ async def safe_answer(callback: CallbackQuery, text: str = "", *, alert: bool = 
         pass
 
 
+async def refresh_engine(ctx: AppContext) -> None:
+    """Rebuild reaction handlers without failing the user-facing operation."""
+    try:
+        await ctx.engine.refresh()
+    except Exception as exc:  # noqa: BLE001 - UI must survive engine issues
+        logger.warning("reaction engine refresh failed: %s", type(exc).__name__)
+
+
 async def main_view(ctx: AppContext, owner_id: int) -> tuple[str, InlineKeyboardMarkup]:
     stats = await ctx.stats.dashboard(owner_id)
     text = texts.main_menu_text(

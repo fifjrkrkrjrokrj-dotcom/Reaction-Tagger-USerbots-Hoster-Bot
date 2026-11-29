@@ -84,7 +84,12 @@ def _message_for(code: str, retry_after: Optional[int]) -> str:
         return "That two-step verification password is not correct."
     if code == "PASSWORD_EMPTY":
         return "The two-step verification password cannot be empty."
-    if code in {"AUTH_KEY_UNREGISTERED", "SESSION_EXPIRED", "SESSION_REVOKED"}:
+    if code in {
+        "AUTH_KEY_UNREGISTERED",
+        "SESSION_EXPIRED",
+        "SESSION_REVOKED",
+        "NOT_AUTHORIZED",
+    }:
         return "This Telegram session is no longer valid. Start the login again."
     if code in {"API_ID_INVALID", "API_HASH_INVALID", "API_ID_PUBLISHED_FLOOD"}:
         return (

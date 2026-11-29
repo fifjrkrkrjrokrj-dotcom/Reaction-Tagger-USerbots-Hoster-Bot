@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Protocol
 
 
@@ -12,7 +12,7 @@ class NotAuthorizedError(RuntimeError):
 
 @dataclass(frozen=True)
 class SentCodeInfo:
-    phone_code_hash: str
+    phone_code_hash: str = field(repr=False)
     code_length: Optional[int] = None
     delivery: Optional[str] = None
     next_delivery: Optional[str] = None
@@ -25,9 +25,9 @@ class AuthorizedUser:
     username: Optional[str]
     first_name: Optional[str]
     last_name: Optional[str]
-    phone: Optional[str]
+    phone: Optional[str] = field(repr=False)
     dc_id: Optional[int]
-    session_string: str
+    session_string: str = field(repr=False)
 
 
 class LoginGateway(Protocol):

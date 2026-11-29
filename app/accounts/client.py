@@ -136,12 +136,17 @@ class TelethonAccountClient:
 
     async def send_reaction(
         self,
-        peer: Optional[Dict[str, Any]],
+        peer: Any,
         chat_id: int,
         message_id: int,
         emoji: str,
     ) -> None:
-        input_peer = build_input_peer(peer)
+        if isinstance(peer, dict):
+            input_peer = build_input_peer(peer)
+        elif peer is not None:
+            input_peer = peer
+        else:
+            input_peer = None
         if input_peer is None:
             input_peer = await self.client.get_input_entity(int(chat_id))
         await self.client(

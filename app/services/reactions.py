@@ -169,7 +169,11 @@ class ReactionManager:
         return {"emoji": emoji, "message_id": message_id}
 
     async def handle_message(
-        self, account_id: str, chat_id: int, message_id: int
+        self,
+        account_id: str,
+        chat_id: int,
+        message_id: int,
+        peer: Any = None,
     ) -> bool:
         # Auto-react mode: every group/channel the account can see is eligible.
         # No manual group registration or account assignment is required.
@@ -191,11 +195,14 @@ class ReactionManager:
         delay = float(settings.get("delay_seconds", 0) or 0)
         if delay > 0:
             await asyncio.sleep(min(delay, 60.0))
+        # Small jitter keeps 15+ accounts from hammering Telegram at the
+        # exact same instant, which otherwise causes FloodWait for some of them.
+        await asyncio.sleep(random.uniform(0.05, 0.35))
 
         emojis = list(settings.get("emojis") or DEFAULT_REACTION_EMOJIS)
         emoji = random.choice(emojis)
         try:
-            await client.send_reaction(None, int(chat_id), int(message_id), emoji)
+            await client.send_reaction(peer, int(chat_id), int(message_id), emoji)
         except FloodWaitError as exc:
             await self._record(
                 owner_id,
@@ -313,10 +320,8 @@ class ReactionEngine:
     def _make_handler(self, account_id: str):
         async def handler(event: Any) -> None:
             try:
-                if getattr(event, "out", False):
-                    return
-                # React in every group/channel the account is in, whether it is
-                # public or private.  Only one-to-one private chats are skipped.
+                # React in every group/channel, public or private.  Skip only
+                # genuine one-to-one private chats.
                 if getattr(event, "is_private", False) is True:
                     return
                 chat_id = getattr(event, "chat_id", None)
@@ -326,7 +331,10 @@ class ReactionEngine:
                 if message is None or not getattr(message, "id", None):
                     return
                 await self._manager.handle_message(
-                    account_id, int(chat_id), int(message.id)
+                    account_id,
+                    int(chat_id),
+                    int(message.id),
+                    getattr(event, "input_chat", None),
                 )
             except Exception as exc:  # noqa: BLE001 - never break the client loop
                 logger.warning(

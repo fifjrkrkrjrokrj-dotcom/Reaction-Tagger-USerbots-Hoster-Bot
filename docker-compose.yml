@@ -1,0 +1,17 @@
+services:
+  bot:
+    build: .
+    container_name: reaction-manager-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    # MongoDB Atlas is external. Do not add a local MongoDB fallback: the bot
+    # intentionally refuses to run without the configured Atlas database.
+    volumes:
+      # Only temporary uploads live here. Sessions are encrypted in MongoDB.
+      - ./data:/app/data
+    # Uncomment when you want the optional HTTP health endpoint:
+    # ports:
+    #   - "8080:8080"
+    # environment:
+    #   PORT: "8080"

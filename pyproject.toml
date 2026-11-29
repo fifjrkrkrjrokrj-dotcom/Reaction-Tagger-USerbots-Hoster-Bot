@@ -1,0 +1,12 @@
+[project]
+name = "reaction-tagger-userbots-hoster-bot"
+version = "1.0.0"
+description = "Owner-only Telegram multi-account reaction manager with Telethon, aiogram and MongoDB Atlas"
+requires-python = ">=3.11"
+readme = "README.md"
+license = { text = "MIT" }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-ra"

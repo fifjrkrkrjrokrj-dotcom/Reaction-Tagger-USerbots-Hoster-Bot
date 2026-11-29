@@ -1,0 +1,34 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Runtime data (temporary uploads; sessions live in MongoDB)
+data/
+*.log
+
+# Telethon session files must never be committed
+*.session
+*.session-journal
+
+# Backups may contain encrypted sessions and private data
+backup*.json
+reaction-manager-backup-*.json
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

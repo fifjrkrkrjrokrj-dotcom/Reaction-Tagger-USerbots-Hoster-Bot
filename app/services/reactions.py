@@ -315,11 +315,9 @@ class ReactionEngine:
             try:
                 if getattr(event, "out", False):
                     return
-                # Auto-react to groups/channels only, never private chats.
-                if not (
-                    getattr(event, "is_group", False)
-                    or getattr(event, "is_channel", False)
-                ):
+                # React in every group/channel the account is in, whether it is
+                # public or private.  Only one-to-one private chats are skipped.
+                if getattr(event, "is_private", False) is True:
                     return
                 chat_id = getattr(event, "chat_id", None)
                 if chat_id is None:

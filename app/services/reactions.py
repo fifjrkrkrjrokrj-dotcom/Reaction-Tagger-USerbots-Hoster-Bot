@@ -171,19 +171,14 @@ class ReactionManager:
     async def handle_message(
         self, account_id: str, chat_id: int, message_id: int
     ) -> bool:
+        # Auto-react mode: every group/channel the account can see is eligible.
+        # No manual group registration or account assignment is required.
         account = await self._repos.accounts.get_any(account_id)
         if account is None or not account.get("enabled", True):
             return False
         owner_id = int(account["owner_id"])
-        group = await self._repos.groups.get_by_chat(owner_id, int(chat_id))
-        if group is None or not group.get("approved", True):
-            return False
 
-        assignments = await self._repos.assignments.list_for_account(account_id)
-        if not any(doc.get("group_id") == group["_id"] for doc in assignments):
-            return False
-
-        settings = await self.settings(owner_id, group["_id"])
+        settings = await self.settings(owner_id, str(chat_id))
         if not settings.get("enabled", True):
             return False
         if random.random() > float(settings.get("probability", 1.0)):
@@ -200,14 +195,12 @@ class ReactionManager:
         emojis = list(settings.get("emojis") or DEFAULT_REACTION_EMOJIS)
         emoji = random.choice(emojis)
         try:
-            await client.send_reaction(
-                group.get("peer"), int(chat_id), int(message_id), emoji
-            )
+            await client.send_reaction(None, int(chat_id), int(message_id), emoji)
         except FloodWaitError as exc:
             await self._record(
                 owner_id,
                 account_id,
-                group["_id"],
+                str(chat_id),
                 int(chat_id),
                 int(message_id),
                 emoji,
@@ -220,7 +213,7 @@ class ReactionManager:
             await self._record(
                 owner_id,
                 account_id,
-                group["_id"],
+                str(chat_id),
                 int(chat_id),
                 int(message_id),
                 emoji,
@@ -232,7 +225,7 @@ class ReactionManager:
         await self._record(
             owner_id,
             account_id,
-            group["_id"],
+            str(chat_id),
             int(chat_id),
             int(message_id),
             emoji,
@@ -303,14 +296,9 @@ class ReactionEngine:
             self._handlers.clear()
             for account_id, runtime in self._accounts.runtimes().items():
                 account = await self._accounts.get_account_by_id(account_id)
-                if account is None:
+                if account is None or not account.get("enabled", True):
                     continue
-                owner_id = int(account["owner_id"])
-                groups = await self._manager_group_ids(owner_id, account_id)
-                if not groups:
-                    continue
-                chat_ids: Set[int] = {int(group["chat_id"]) for group in groups}
-                handler = self._make_handler(account_id, chat_ids)
+                handler = self._make_handler(account_id)
                 try:
                     runtime.client.add_event_handler(handler, events.NewMessage())
                 except Exception as exc:  # noqa: BLE001
@@ -322,27 +310,32 @@ class ReactionEngine:
                     continue
                 self._handlers[account_id] = [handler]
 
-    def _make_handler(self, account_id: str, chat_ids: Set[int]):
+    def _make_handler(self, account_id: str):
         async def handler(event: Any) -> None:
             try:
                 if getattr(event, "out", False):
                     return
+                # Auto-react to groups/channels only, never private chats.
+                if not (
+                    getattr(event, "is_group", False)
+                    or getattr(event, "is_channel", False)
+                ):
+                    return
                 chat_id = getattr(event, "chat_id", None)
-                if chat_id is None or int(chat_id) not in chat_ids:
+                if chat_id is None:
                     return
                 message = getattr(event, "message", None)
                 if message is None or not getattr(message, "id", None):
                     return
-                await self._manager.handle_message(account_id, int(chat_id), int(message.id))
+                await self._manager.handle_message(
+                    account_id, int(chat_id), int(message.id)
+                )
             except Exception as exc:  # noqa: BLE001 - never break the client loop
                 logger.warning(
                     "reaction handler error on %s: %s", account_id, type(exc).__name__
                 )
 
         return handler
-
-    async def _manager_group_ids(self, owner_id: int, account_id: str) -> List[Dict[str, Any]]:
-        return await self._accounts.groups_for_account(owner_id, account_id)
 
     def _remove_all(self) -> None:
         for account_id, handlers in self._handlers.items():

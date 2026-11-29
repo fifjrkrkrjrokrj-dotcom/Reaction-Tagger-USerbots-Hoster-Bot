@@ -46,8 +46,9 @@ purane encrypted sessions decrypt nahi honge.
   assignments, reaction settings, reaction history, login history, bot settings
   and activity logs.
 - **Persistent FSM**: MongoDB by default; Redis optional via `REDIS_URL`.
-- **Automatic reactions** through Telethon `NewMessage` handlers and
-  `SendReactionRequest`, with per-group emojis, probability and delay.
+- **Automatic reactions** to every group/channel the account is in, through
+  Telethon `NewMessage` handlers and `SendReactionRequest`. No manual group
+  registration is required; default emojis, probability and delay are used.
 - **Statistics dashboard** and **database panel** (status, info, backup,
   restore).
 - **Owner-only, private-chat-only** access enforced by middleware and a router
@@ -371,15 +372,16 @@ uses the Atlas URI from `.env` and refuses to fall back to local storage.
 
 ### Groups and reactions
 
-- Add a group by `@username`, `t.me` link or numeric chat id. The bot resolves it
-  through an online account and assigns that account.
-- **ASSIGN ALL ACCOUNTS** assigns every connected account to the group.
-- Reaction settings per group:
+- Accounts react automatically to every group/channel they are already in. No
+  manual group registration is required for reactions to work.
+- The optional **GROUPS** section can still be used to inspect or test a group,
+  assign accounts explicitly, or tune reaction settings.
+- Reaction settings:
   - 1–5 emojis
   - probability 0–100%
   - delay 0–60 seconds
   - enable/disable
-  - manual **TEST REACTION**
+  - manual **TEST REACTION** (requires an added group)
 - The reaction engine reacts only to new messages in assigned groups, using the
   account that received the event. FloodWait is recorded as a failure and not
   retried aggressively.

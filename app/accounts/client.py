@@ -143,7 +143,7 @@ class TelethonAccountClient:
     ) -> None:
         input_peer = build_input_peer(peer)
         if input_peer is None:
-            input_peer = await self.client.get_entity(int(chat_id))
+            input_peer = await self.client.get_input_entity(int(chat_id))
         await self.client(
             SendReactionRequest(
                 peer=input_peer,
@@ -157,7 +157,7 @@ class TelethonAccountClient:
     ) -> Optional[int]:
         input_peer = build_input_peer(peer)
         if input_peer is None:
-            input_peer = await self.client.get_entity(int(chat_id))
+            input_peer = await self.client.get_input_entity(int(chat_id))
         messages = await self.client.get_messages(input_peer, limit=1)
         if messages:
             return int(messages[0].id)

@@ -14,7 +14,7 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from app.constants import BACKUP_COLLECTIONS
+from app.constants import BACKUP_COLLECTIONS, COLL_BOT_SETTINGS
 from app.db.models import iso_now
 from app.db.repositories import Repositories
 
@@ -73,6 +73,13 @@ class BackupService:
         for name in BACKUP_COLLECTIONS:
             cursor = self._repos.db[name].find({})
             docs = [doc async for doc in cursor]
+            # Never export the auto-generated encryption key, even though it is
+            # stored in bot_settings.  Backups remain non-secret by default.
+            if name == COLL_BOT_SETTINGS:
+                docs = [
+                    doc for doc in docs
+                    if doc.get("_id") != "session_encryption_key"
+                ]
             payload["collections"][name] = [_encode(doc) for doc in docs]
             payload["counts"][name] = len(docs)
         data = json.dumps(
@@ -112,6 +119,9 @@ class BackupService:
                 doc = _decode(raw_doc)
                 doc_id = doc.get("_id")
                 if not isinstance(doc_id, (str, int)):
+                    continue
+                # Never overwrite the target's encryption key with a restored one.
+                if name == COLL_BOT_SETTINGS and doc_id == "session_encryption_key":
                     continue
                 if "owner_id" in doc:
                     try:

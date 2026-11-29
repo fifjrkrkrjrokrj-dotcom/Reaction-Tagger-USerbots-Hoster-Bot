@@ -143,7 +143,13 @@ ZIP:
 
 ### Key rules
 
-- **Back up `SESSION_ENCRYPTION_KEY` separately** from database backups.
+- `SESSION_ENCRYPTION_KEY` is optional. If you leave it empty, the bot
+  generates a key on first start and stores it in MongoDB
+  (`bot_settings.session_encryption_key`). That is convenient, but the key then
+  lives in the same database as the sessions, so set an explicit key for
+  production.
+- **Back up an explicit `SESSION_ENCRYPTION_KEY` separately** from database
+  backups. Auto-generated keys are intentionally excluded from JSON backups.
 - **Never change the key** after adding accounts unless you will remove and
   re-add every account.
 - **Never commit `.env`** or `.session` files. They are in `.gitignore`.
@@ -207,7 +213,7 @@ Copy `.env.example` to `.env` and fill in real values.
 | `API_HASH` | yes | Telegram API hash |
 | `MONGO_URL` | yes | MongoDB Atlas connection string |
 | `DATABASE_NAME` | no | Default `telegram_reaction_manager` |
-| `SESSION_ENCRYPTION_KEY` | yes | 32-byte base64 key (or 64-char hex / strong passphrase) |
+| `SESSION_ENCRYPTION_KEY` | no | Optional 32-byte base64 key (or 64-char hex / strong passphrase). If omitted, the bot generates one on first start and stores it in MongoDB. |
 | `REDIS_URL` | no | Enables Redis FSM; otherwise MongoDB FSM is used |
 | `AUTH_TIMEOUT_SECONDS` | no | Pending login TTL, default `600` |
 | `MAX_CODE_ATTEMPTS` | no | Default `3` |
@@ -400,7 +406,7 @@ uses the Atlas URI from `.env` and refuses to fall back to local storage.
 | Bot restart | survive (Atlas) | survive |
 | Railway redeploy | survive (Atlas) | survive |
 | New VPS / reinstall | survive (Atlas) | survive |
-| Move to another Atlas cluster | restore backup JSON | survive if the same key is used |
+| Move to another Atlas cluster | restore backup JSON | survive if the same key is used, or if the Atlas data (including `bot_settings`) is migrated |
 | Lost `SESSION_ENCRYPTION_KEY` | records remain | **cannot decrypt** |
 | Changed `SESSION_ENCRYPTION_KEY` | records remain | **cannot decrypt** |
 
@@ -408,7 +414,9 @@ uses the Atlas URI from `.env` and refuses to fall back to local storage.
 
 1. In the bot: **DATABASE → BACKUP DATABASE**.
 2. Save the JSON somewhere safe.
-3. Save `SESSION_ENCRYPTION_KEY` in a **separate** password manager entry.
+3. If you set an explicit `SESSION_ENCRYPTION_KEY`, save it in a **separate**
+   password manager entry.  Auto-generated keys are stored in MongoDB and are
+   intentionally excluded from JSON backups.
 4. Optionally take an Atlas snapshot as a second layer.
 
 ### Restore on a new host

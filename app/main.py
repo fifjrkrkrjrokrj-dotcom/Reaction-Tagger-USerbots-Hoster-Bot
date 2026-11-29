@@ -12,7 +12,9 @@ Startup order matters:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
+import secrets
 import shutil
 import sys
 import time
@@ -128,6 +130,27 @@ async def run() -> None:
     await db.ensure_indexes()
 
     repos = Repositories(db.db)
+
+    # The encryption key is optional.  When it is not supplied we generate one
+    # on first start and persist it in MongoDB, so the deployment does not have
+    # to manage a separate secret.  Explicit keys always take precedence and are
+    # never written to the database.
+    encryption_key = settings.session_encryption_key
+    if not encryption_key:
+        stored = await repos.bot_settings.get("session_encryption_key")
+        if isinstance(stored, str) and stored.strip():
+            encryption_key = stored.strip()
+            logger.warning(
+                "SESSION_ENCRYPTION_KEY was not provided; using the key stored in MongoDB."
+            )
+        else:
+            encryption_key = SessionCipher.generate_key()
+            await repos.bot_settings.set("session_encryption_key", encryption_key)
+            logger.warning(
+                "SESSION_ENCRYPTION_KEY was not provided; generated a new key and "
+                "stored it in MongoDB (bot_settings.session_encryption_key)."
+            )
+    settings = dataclasses.replace(settings, session_encryption_key=encryption_key)
     cipher = SessionCipher(settings.session_encryption_key)
     session_store = SessionStore(cipher, repos.sessions)
 

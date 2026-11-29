@@ -124,7 +124,21 @@ class Settings:
         bot_token = _required("BOT_TOKEN")
         api_hash = _required("API_HASH")
         mongo_url = _required("MONGO_URL")
-        encryption_key = _required("SESSION_ENCRYPTION_KEY")
+        # The key is optional.  When it is omitted the bot generates one on
+        # first start and stores it in MongoDB, so deployments do not have to
+        # manage a separate secret.  Setting it explicitly is still recommended
+        # for production because the key then never lives in the database.
+        encryption_key = os.getenv("SESSION_ENCRYPTION_KEY", "").strip()
+        if encryption_key and _is_placeholder(encryption_key):
+            raise ConfigError(
+                "SESSION_ENCRYPTION_KEY is still a placeholder. "
+                "Leave it empty for auto-generation or set a real key."
+            )
+        if encryption_key and len(encryption_key) < 16:
+            raise ConfigError(
+                "SESSION_ENCRYPTION_KEY is too short. Use at least 32 random "
+                "characters, or leave it empty for auto-generation."
+            )
         database_name = os.getenv(
             "DATABASE_NAME", "telegram_reaction_manager"
         ).strip()
@@ -134,11 +148,6 @@ class Settings:
         if not _DB_NAME_RE.match(database_name):
             raise ConfigError(
                 "DATABASE_NAME may only contain letters, digits, '_' and '-' (max 64 chars)."
-            )
-        if len(encryption_key) < 16:
-            raise ConfigError(
-                "SESSION_ENCRYPTION_KEY is too short. Use at least 32 random characters "
-                "(a base64 32-byte key is ideal)."
             )
 
         owner_id = _int("OWNER_ID", 0, minimum=1)

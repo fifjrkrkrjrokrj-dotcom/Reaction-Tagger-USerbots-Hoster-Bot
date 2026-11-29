@@ -47,7 +47,7 @@ def default_settings(group_id: str) -> Dict[str, Any]:
         "group_id": group_id,
         "emojis": list(DEFAULT_REACTION_EMOJIS),
         "probability": 1.0,
-        "delay_seconds": 2.0,
+        "delay_seconds": 0.0,
         "enabled": True,
     }
 
@@ -130,7 +130,7 @@ class ReactionManager:
                 group.get("peer"), int(group["chat_id"]), int(message_id), emoji
             )
         except FloodWaitError as exc:
-            await self._record(
+            self._record(
                 owner_id,
                 account_id,
                 group_id,
@@ -144,7 +144,7 @@ class ReactionManager:
                 f"Telegram asked to wait {getattr(exc, 'seconds', 0)} seconds."
             ) from exc
         except Exception as exc:  # noqa: BLE001
-            await self._record(
+            self._record(
                 owner_id,
                 account_id,
                 group_id,
@@ -156,7 +156,7 @@ class ReactionManager:
             )
             raise ReactionError("Telegram rejected the reaction.") from exc
 
-        await self._record(
+        self._record(
             owner_id,
             account_id,
             group_id,
@@ -197,14 +197,14 @@ class ReactionManager:
             await asyncio.sleep(min(delay, 60.0))
         # Small jitter keeps 15+ accounts from hammering Telegram at the
         # exact same instant, which otherwise causes FloodWait for some of them.
-        await asyncio.sleep(random.uniform(0.05, 0.35))
+        await asyncio.sleep(random.uniform(0.0, 0.12))
 
         emojis = list(settings.get("emojis") or DEFAULT_REACTION_EMOJIS)
         emoji = random.choice(emojis)
         try:
             await client.send_reaction(peer, int(chat_id), int(message_id), emoji)
         except FloodWaitError as exc:
-            await self._record(
+            self._record(
                 owner_id,
                 account_id,
                 str(chat_id),
@@ -217,7 +217,7 @@ class ReactionManager:
             logger.warning("reaction flood wait on account %s", account_id)
             return False
         except Exception as exc:  # noqa: BLE001
-            await self._record(
+            self._record(
                 owner_id,
                 account_id,
                 str(chat_id),
@@ -229,7 +229,7 @@ class ReactionManager:
             )
             return False
 
-        await self._record(
+        self._record(
             owner_id,
             account_id,
             str(chat_id),
@@ -241,7 +241,7 @@ class ReactionManager:
         )
         return True
 
-    async def _record(
+    def _record(
         self,
         owner_id: int,
         account_id: str,
@@ -252,19 +252,26 @@ class ReactionManager:
         status: str,
         error: Optional[str],
     ) -> None:
+        # History writes must never block the reaction path or the event loop.
+        async def _write() -> None:
+            try:
+                await self._repos.reaction_history.record(
+                    owner_id,
+                    account_id=account_id,
+                    group_id=group_id,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    emoji=emoji,
+                    status=status,
+                    error=error,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.error("reaction history write failed: %s", type(exc).__name__)
+
         try:
-            await self._repos.reaction_history.record(
-                owner_id,
-                account_id=account_id,
-                group_id=group_id,
-                chat_id=chat_id,
-                message_id=message_id,
-                emoji=emoji,
-                status=status,
-                error=error,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.error("reaction history write failed: %s", type(exc).__name__)
+            asyncio.create_task(_write())
+        except RuntimeError:
+            pass
 
     async def _log(
         self, owner_id: int, action: str, detail: str, meta: Optional[dict] = None
@@ -330,11 +337,13 @@ class ReactionEngine:
                 message = getattr(event, "message", None)
                 if message is None or not getattr(message, "id", None):
                     return
-                await self._manager.handle_message(
-                    account_id,
-                    int(chat_id),
-                    int(message.id),
-                    getattr(event, "input_chat", None),
+                asyncio.create_task(
+                    self._manager.handle_message(
+                        account_id,
+                        int(chat_id),
+                        int(message.id),
+                        getattr(event, "input_chat", None),
+                    )
                 )
             except Exception as exc:  # noqa: BLE001 - never break the client loop
                 logger.warning(

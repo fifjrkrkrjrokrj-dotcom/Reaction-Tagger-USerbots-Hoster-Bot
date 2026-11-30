@@ -2,7 +2,7 @@
 
 Owner-only Telegram bot that logs in to multiple Telegram accounts, stores the
 sessions encrypted in **MongoDB Atlas**, and automatically reacts to new messages
-in selected groups.
+in every group/channel each account has joined.
 
 Built with **aiogram 3**, **Telethon**, **Motor** and **MongoDB Atlas**. It is
 designed to survive restarts, Railway redeploys and VPS reinstalls: accounts,
@@ -382,9 +382,18 @@ uses the Atlas URI from `.env` and refuses to fall back to local storage.
   - delay 0–60 seconds
   - enable/disable
   - manual **TEST REACTION** (requires an added group)
-- The reaction engine reacts only to new messages in assigned groups, using the
-  account that received the event. FloodWait is recorded as a failure and not
-  retried aggressively.
+- Every account reacts in every group/channel it has joined. Only one-to-one
+  private chats are skipped.
+- Per account, the same sender is reacted to at most once per cycle, so reactions
+  spread across as many different users as possible.
+- Reactions are serialised per account with a 6-10 second random interval and a
+  short jitter. This keeps request rates low enough to avoid FloodWait.
+- If Telegram still returns FloodWait, that account pauses reactions for the
+  requested time instead of retrying aggressively.
+- Each successful reaction is logged to that same account's **Saved Messages**
+  with the message link, group name and emoji used.
+- The optional **GROUPS** section can still be used to inspect or test a group,
+  assign accounts explicitly, or tune reaction settings.
 
 ### Database panel
 

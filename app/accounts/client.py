@@ -134,6 +134,10 @@ class TelethonAccountClient:
             "is_megagroup": bool(getattr(entity, "megagroup", False)),
         }
 
+    async def log_to_saved(self, text: str) -> None:
+        """Write a log entry to this account's own Saved Messages chat."""
+        await self.client.send_message("me", text, link_preview=False)
+
     async def send_reaction(
         self,
         peer: Any,

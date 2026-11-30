@@ -98,15 +98,6 @@ class TelethonAccountClient:
             raise ConnectionError("could not connect to Telegram")
         if not await self._client.is_user_authorized():
             raise NotAuthorizedError("session is not authorized")
-        # StringSession starts with an empty entity cache; warming up dialogs
-        # populates channel/group access hashes so Telethon can resolve peers
-        # and recover from update gaps across all joined chats.
-        try:
-            await self._client.get_dialogs(limit=100)
-        except FloodWaitError:
-            pass
-        except Exception as exc:  # noqa: BLE001 - best-effort cache warmup
-            logger.debug("dialog cache warmup skipped: %s", type(exc).__name__)
 
     async def get_me(self) -> AuthorizedUser:
         me = await self.client.get_me()
@@ -181,31 +172,29 @@ class TelethonAccountClient:
         else:
             input_peer = None
         if input_peer is None:
-            try:
-                input_peer = await self.client.get_input_entity(int(chat_id))
-            except ValueError:
-                await self.client.get_dialogs(limit=50)
-                input_peer = await self.client.get_input_entity(int(chat_id))
+            input_peer = await self.client.get_input_entity(int(chat_id))
 
-        candidates = [str(emoji)] + [
-            fallback for fallback in DEFAULT_REACTION_EMOJIS if fallback != str(emoji)
-        ]
-        last_exc: Optional[BaseException] = None
-        for candidate in candidates:
-            try:
+        target_emoji = str(emoji)
+        try:
+            await self.client(
+                SendReactionRequest(
+                    peer=input_peer,
+                    msg_id=int(message_id),
+                    reaction=[ReactionEmoji(emoticon=target_emoji)],
+                )
+            )
+        except ReactionInvalidError:
+            # If the specific emoji is not allowed in this group, try the universal 👍 fallback once.
+            if target_emoji != "👍":
                 await self.client(
                     SendReactionRequest(
                         peer=input_peer,
                         msg_id=int(message_id),
-                        reaction=[ReactionEmoji(emoticon=candidate)],
+                        reaction=[ReactionEmoji(emoticon="👍")],
                     )
                 )
-                return
-            except ReactionInvalidError as exc:
-                last_exc = exc
-                continue
-        if last_exc is not None:
-            raise last_exc
+            else:
+                raise
 
     async def latest_message_id(
         self, peer: Optional[Dict[str, Any]], chat_id: int

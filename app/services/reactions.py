@@ -87,8 +87,8 @@ def is_real_user_sender(sender: Any, sender_id: Optional[int]) -> bool:
         uid = int(getattr(sender, "id", sender_id) or 0)
     except (TypeError, ValueError):
         return False
-    # 777000 is Telegram's official service notification account.
-    if uid == 777000:
+    # 777000 is Telegram Service, 1087968824 is GroupAnonymousBot, 136817688 is Channel_Bot
+    if uid in (777000, 1087968824, 136817688):
         return False
     return uid > 0
 
@@ -148,10 +148,11 @@ class ReactionManager:
         self._repos = repos
         self._accounts = accounts
         # Per-account rate limiting plus per-chat "one reaction per sender per
-        # cycle" tracking.  A burst of 5 reactions is allowed immediately, then
-        # each account settles at one reaction per second (60/minute).
-        self._bucket_capacity = 5.0
-        self._bucket_refill_seconds = 1.0
+        # cycle" tracking.  A burst of 3 reactions is allowed immediately, then
+        # each account settles at one reaction per 2.0 seconds (30/minute),
+        # matching Telegram's safe rate limit for userbot reactions.
+        self._bucket_capacity = 3.0
+        self._bucket_refill_seconds = 2.0
         self._max_flood_wait = 3600.0
         self._cycle_seconds = 3600.0
         self._max_cycle_users = 5000
@@ -382,6 +383,8 @@ class ReactionManager:
             delay = float(settings.get("delay_seconds", 0) or 0)
             if delay > 0:
                 await asyncio.sleep(min(delay, 60.0))
+            # Small jitter prevents multiple accounts from hitting Telegram at the exact same millisecond.
+            await asyncio.sleep(random.uniform(0.1, 0.5))
 
             # Mark this sender as covered before the network call, so concurrent
             # messages cannot bypass the distinct-user rule.
@@ -624,16 +627,24 @@ class ReactionEngine:
                 # genuine one-to-one private chats.
                 if getattr(event, "is_private", False) is True:
                     return
+                # Never react to outgoing messages sent by the userbot itself.
+                if getattr(event, "out", False) is True:
+                    return
                 chat_id = getattr(event, "chat_id", None)
                 if chat_id is None:
                     return
                 message = getattr(event, "message", None)
                 if message is None or not getattr(message, "id", None):
                     return
+                if getattr(message, "out", False) is True:
+                    return
                 # Skip service messages (join/leave/pin) and channel posts.
                 if isinstance(message, types.MessageService) or getattr(message, "action", None) is not None:
                     return
                 if getattr(message, "post", False):
+                    return
+                # Skip messages sent via inline bots (e.g. @like, @vote)
+                if getattr(message, "via_bot_id", None) is not None:
                     return
                 from_id = getattr(message, "from_id", None)
                 if isinstance(from_id, (types.PeerChannel, types.PeerChat)):
@@ -657,6 +668,10 @@ class ReactionEngine:
                 if sender_id is None:
                     sender_id = getattr(message, "sender_id", None)
 
+                # Skip known bot/service IDs (Telegram Notifications, GroupAnonymousBot, Channel_Bot)
+                if sender_id in (777000, 1087968824, 136817688):
+                    return
+
                 # React only to real people.  Bot messages, channel posts and
                 # anonymous-admin posts are not real users, so ignore them.
                 sender = getattr(event, "sender", None)
@@ -671,7 +686,7 @@ class ReactionEngine:
                         return
                 elif sender_id is not None:
                     uid = int(sender_id)
-                    if uid <= 0 or uid == 777000:
+                    if uid <= 0 or uid in (777000, 1087968824, 136817688):
                         return
                     cached = self._sender_human_cache.get(uid)
                     if cached is False:

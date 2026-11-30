@@ -7,10 +7,12 @@ import logging
 import random
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from telethon import events
 from telethon.errors import FloodWaitError
+from telethon.tl import types
 
 from app.accounts.manager import AccountManager
 from app.constants import DEFAULT_REACTION_EMOJIS
@@ -23,6 +25,72 @@ _TEXT_RE = re.compile(r"[A-Za-z0-9]")
 
 class ReactionError(RuntimeError):
     pass
+
+
+class _TokenBucket:
+    """Async per-account reaction limiter.
+
+    A token bucket lets an account answer a short burst immediately (so a new
+    message is reacted to without a long delay) and then settles into a steady
+    per-account rate.  The defaults are deliberately conservative: Telegram does
+    not publish an exact reaction limit, but community measurements put safe
+    userbot traffic around 20-30 reactions per minute per account.
+    """
+
+    def __init__(self, capacity: float, refill_seconds: float) -> None:
+        self.capacity = max(1.0, float(capacity))
+        self.refill_seconds = max(0.001, float(refill_seconds))
+        self.refill_rate = 1.0 / self.refill_seconds
+        self.tokens = self.capacity
+        self.updated = time.monotonic()
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            while True:
+                now = time.monotonic()
+                elapsed = now - self.updated
+                if elapsed > 0:
+                    self.tokens = min(
+                        self.capacity, self.tokens + elapsed * self.refill_rate
+                    )
+                    self.updated = now
+                if self.tokens >= 1.0:
+                    self.tokens -= 1.0
+                    return
+                wait = (1.0 - self.tokens) / self.refill_rate
+                await asyncio.sleep(max(0.01, wait))
+
+    def drain(self) -> None:
+        """Remove all tokens (used after Telegram asks us to slow down)."""
+        self.tokens = 0.0
+        self.updated = time.monotonic()
+
+
+def is_real_user_sender(sender: Any, sender_id: Optional[int]) -> bool:
+    """Return True only for messages sent by a real human account.
+
+    Messages from bots, channels, deleted accounts and anonymous admins are
+    skipped.  When ``sender`` is ``None`` we cannot prove whether a positive
+    ``sender_id`` is a human or a bot (both have positive user IDs), so we
+    return ``False`` unless the caller resolved the ``User`` entity first.
+    """
+    if sender is None:
+        return False
+    if not isinstance(sender, types.User):
+        return False
+    if bool(getattr(sender, "bot", False)):
+        return False
+    if bool(getattr(sender, "deleted", False)):
+        return False
+    try:
+        uid = int(getattr(sender, "id", sender_id) or 0)
+    except (TypeError, ValueError):
+        return False
+    # 777000 is Telegram's official service notification account.
+    if uid == 777000:
+        return False
+    return uid > 0
 
 
 def parse_emojis(raw: str) -> List[str]:
@@ -79,24 +147,43 @@ class ReactionManager:
     def __init__(self, repos: Repositories, accounts: AccountManager) -> None:
         self._repos = repos
         self._accounts = accounts
-        # Per-account throttling and per-chat "one reaction per sender per cycle"
-        # tracking.  This maximises the number of distinct users that get a
-        # reaction while keeping the request rate low enough to avoid FloodWait.
-        self._min_interval = 6.0
-        self._max_interval = 10.0
+        # Per-account rate limiting plus per-chat "one reaction per sender per
+        # cycle" tracking.  A burst of 5 reactions is allowed immediately, then
+        # each account settles at one reaction per second (60/minute).
+        self._bucket_capacity = 5.0
+        self._bucket_refill_seconds = 1.0
         self._max_flood_wait = 3600.0
         self._cycle_seconds = 3600.0
         self._max_cycle_users = 5000
+        self._cache_ttl = 30.0
+        self._account_cache: dict[str, tuple[float, Optional[Dict[str, Any]]]] = {}
+        self._settings_cache: dict[tuple[int, str], tuple[float, Dict[str, Any]]] = {}
         self._reacted_users: dict[str, set[int]] = {}
         self._cycle_started: dict[str, float] = {}
-        self._last_reaction_at: dict[str, float] = {}
+        self._buckets: dict[str, _TokenBucket] = {}
         self._cooldown_until: dict[str, float] = {}
         self._account_locks: dict[str, asyncio.Lock] = {}
         self._record_tasks: Set[asyncio.Task] = set()
 
+    async def _get_account_cached(self, account_id: str) -> Optional[Dict[str, Any]]:
+        now = time.monotonic()
+        cached = self._account_cache.get(account_id)
+        if cached is not None and (now - cached[0]) < self._cache_ttl:
+            return cached[1]
+        doc = await self._repos.accounts.get_any(account_id)
+        self._account_cache[account_id] = (now, doc)
+        return doc
+
     async def settings(self, owner_id: int, group_id: str) -> Dict[str, Any]:
+        key = (int(owner_id), str(group_id))
+        now = time.monotonic()
+        cached = self._settings_cache.get(key)
+        if cached is not None and (now - cached[0]) < self._cache_ttl:
+            return cached[1]
         doc = await self._repos.reaction_settings.get(owner_id, group_id)
-        return doc or default_settings(group_id)
+        result = doc or default_settings(group_id)
+        self._settings_cache[key] = (now, result)
+        return result
 
     async def update_settings(
         self,
@@ -135,6 +222,7 @@ class ReactionManager:
             delay_seconds=final_delay,
             enabled=final_enabled,
         )
+        self._settings_cache[(int(owner_id), str(group_id))] = (time.monotonic(), doc)
         await self._log(
             owner_id,
             "reaction_settings_updated",
@@ -226,7 +314,7 @@ class ReactionManager:
     ) -> bool:
         # Auto-react mode: every group/channel the account can see is eligible.
         # No manual group registration or account assignment is required.
-        account = await self._repos.accounts.get_any(account_id)
+        account = await self._get_account_cached(account_id)
         if account is None or not account.get("enabled", True):
             return False
         owner_id = int(account["owner_id"])
@@ -276,35 +364,40 @@ class ReactionManager:
             if client is None:
                 return False
 
-            # Per-account throttling: never react faster than a random interval
-            # in [_min_interval, _max_interval].  Holding the account lock while
-            # sleeping guarantees requests are actually spaced out.
-            interval = random.uniform(self._min_interval, self._max_interval)
-            last_at = self._last_reaction_at.get(account_id, 0.0)
-            wait_for = interval - (now - last_at)
-            if wait_for > 0:
-                await asyncio.sleep(wait_for)
+            # Per-account token bucket: the first few reactions are immediate,
+            # then the account settles into a steady rate.  Holding the account
+            # lock while waiting guarantees the bucket is actually respected.
+            bucket = self._buckets.get(account_id)
+            if (
+                bucket is None
+                or bucket.capacity != self._bucket_capacity
+                or bucket.refill_seconds != self._bucket_refill_seconds
+            ):
+                bucket = _TokenBucket(
+                    self._bucket_capacity, self._bucket_refill_seconds
+                )
+                self._buckets[account_id] = bucket
+            await bucket.acquire()
 
             delay = float(settings.get("delay_seconds", 0) or 0)
             if delay > 0:
                 await asyncio.sleep(min(delay, 60.0))
-            await asyncio.sleep(random.uniform(0.0, 0.25))
 
-            # Mark this sender as covered and update the throttle timestamp
-            # before the network call, so concurrent messages cannot bypass the
-            # limits.
+            # Mark this sender as covered before the network call, so concurrent
+            # messages cannot bypass the distinct-user rule.
             if sender_id is not None:
                 reacted.add(sender_id)
-            self._last_reaction_at[account_id] = time.monotonic()
 
             emojis = list(settings.get("emojis") or DEFAULT_REACTION_EMOJIS)
             emoji = random.choice(emojis)
             try:
                 await client.send_reaction(peer, int(chat_id), int(message_id), emoji)
             except FloodWaitError as exc:
-                # Allow this sender to be retried later.
+                # Allow this sender to be retried later and drain the bucket so
+                # the account does not immediately burst again after cooldown.
                 if sender_id is not None:
                     reacted.discard(sender_id)
+                bucket.drain()
                 wait = min(
                     max(1.0, float(getattr(exc, "seconds", 60) or 60)),
                     self._max_flood_wait,
@@ -351,16 +444,17 @@ class ReactionManager:
                 "sent",
                 None,
             )
-            await self._log_to_saved(
-                client,
-                account_id,
-                int(chat_id),
-                int(message_id),
-                emoji,
-                chat_username,
-                chat_title,
-            )
-            return True
+
+        await self._log_to_saved(
+            client,
+            account_id,
+            int(chat_id),
+            int(message_id),
+            emoji,
+            chat_username,
+            chat_title,
+        )
+        return True
 
     async def _log_to_saved(
         self,
@@ -384,15 +478,12 @@ class ReactionManager:
             )
             await client.log_to_saved(text)
         except FloodWaitError as exc:
-            wait = min(
-                max(1.0, float(getattr(exc, "seconds", 60) or 60)),
-                self._max_flood_wait,
-            )
-            self._cooldown_until[account_id] = time.monotonic() + wait
-            logger.warning(
-                "saved-message log on %s hit FloodWait; pausing for %.0fs",
+            # Messaging limits (SpamBot / Saved Messages FloodWait) must NEVER
+            # pause reactions: SendReactionRequest still works on limited accounts.
+            logger.debug(
+                "saved-message log on %s hit FloodWait (%ss); skipping log",
                 account_id,
-                wait,
+                getattr(exc, "seconds", 0),
             )
         except Exception as exc:  # noqa: BLE001 - logging must never break reactions
             logger.debug(
@@ -457,10 +548,18 @@ class ReactionEngine:
         self._handlers: Dict[str, List[Any]] = {}
         self._handler_clients: Dict[str, Any] = {}
         self._lock = asyncio.Lock()
+        # Cache whether a numeric sender_id belongs to a real human user so
+        # we only ever call event.get_sender() once per unknown sender.
+        self._sender_human_cache: Dict[int, bool] = {}
+        self._max_sender_cache = 10_000
         # asyncio only keeps weak references to tasks.  Without a strong
         # reference a reaction task can be garbage-collected while it waits for
         # its throttle sleep, which makes reactions silently disappear.
         self._tasks: Set[asyncio.Task] = set()
+
+    @property
+    def handler_count(self) -> int:
+        return len(self._handlers)
 
     async def start(self) -> None:
         await self.refresh()
@@ -471,7 +570,7 @@ class ReactionEngine:
             self._handlers.clear()
             self._handler_clients.clear()
 
-    async def refresh(self) -> None:
+    async def refresh(self, account_id: Optional[str] = None) -> None:
         async with self._lock:
             current = self._accounts.runtimes()
 
@@ -506,9 +605,17 @@ class ReactionEngine:
                     continue
                 self._handlers[account_id] = [handler]
                 self._handler_clients[account_id] = runtime.client
+                logger.info("reaction handler registered for account %s", account_id)
             logger.info(
-                "reaction engine active for %s account(s)", len(self._handlers)
+                "reaction engine active for %s account(s): %s",
+                len(self._handlers),
+                ", ".join(sorted(self._handlers)) or "none",
             )
+
+    def _cache_sender_kind(self, sender_id: int, is_human: bool) -> None:
+        if len(self._sender_human_cache) >= self._max_sender_cache:
+            self._sender_human_cache.clear()
+        self._sender_human_cache[int(sender_id)] = bool(is_human)
 
     def _make_handler(self, account_id: str):
         async def handler(event: Any) -> None:
@@ -523,11 +630,67 @@ class ReactionEngine:
                 message = getattr(event, "message", None)
                 if message is None or not getattr(message, "id", None):
                     return
+                # Skip service messages (join/leave/pin) and channel posts.
+                if isinstance(message, types.MessageService) or getattr(message, "action", None) is not None:
+                    return
+                if getattr(message, "post", False):
+                    return
+                from_id = getattr(message, "from_id", None)
+                if isinstance(from_id, (types.PeerChannel, types.PeerChat)):
+                    return
+
+                # Do not react to a large backlog of old messages after a slow
+                # start, a reconnect or a FloodWait.  Live messages are always
+                # well within this window.
+                message_date = getattr(message, "date", None)
+                if isinstance(message_date, datetime):
+                    try:
+                        age = (
+                            datetime.now(timezone.utc) - message_date
+                        ).total_seconds()
+                    except (TypeError, ValueError):
+                        age = 0.0
+                    if age > 60:
+                        return
+
                 sender_id = getattr(event, "sender_id", None)
                 if sender_id is None:
-                    message_obj = getattr(event, "message", None)
-                    if message_obj is not None:
-                        sender_id = getattr(message_obj, "sender_id", None)
+                    sender_id = getattr(message, "sender_id", None)
+
+                # React only to real people.  Bot messages, channel posts and
+                # anonymous-admin posts are not real users, so ignore them.
+                sender = getattr(event, "sender", None)
+                if sender is None:
+                    sender = getattr(message, "sender", None)
+
+                if sender is not None:
+                    human = is_real_user_sender(sender, sender_id)
+                    if sender_id is not None:
+                        self._cache_sender_kind(int(sender_id), human)
+                    if not human:
+                        return
+                elif sender_id is not None:
+                    uid = int(sender_id)
+                    if uid <= 0 or uid == 777000:
+                        return
+                    cached = self._sender_human_cache.get(uid)
+                    if cached is False:
+                        return
+                    if cached is None:
+                        get_sender = getattr(event, "get_sender", None)
+                        if callable(get_sender):
+                            try:
+                                sender = await get_sender()
+                            except Exception:  # noqa: BLE001
+                                sender = None
+                        human = is_real_user_sender(sender, uid)
+                        if sender is not None:
+                            self._cache_sender_kind(uid, human)
+                        if not human:
+                            return
+                else:
+                    return
+
                 chat = getattr(event, "chat", None)
                 chat_username = (
                     getattr(chat, "username", None) if chat is not None else None

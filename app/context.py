@@ -39,3 +39,4 @@ class AppContext:
     started_at: float = field(default_factory=time.monotonic)
     startup_task: Any = None
     cleanup_task: Any = None
+    health_task: Any = None

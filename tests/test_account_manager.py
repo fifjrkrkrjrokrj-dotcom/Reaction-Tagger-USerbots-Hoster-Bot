@@ -76,6 +76,23 @@ async def test_accounts_survive_restart():
 
 
 @pytest.mark.asyncio
+async def test_connect_all_only_disconnected_skips_healthy_accounts():
+    manager, repos, registry = build_manager()
+    registry.users["session-1"] = make_user(1, session_string="session-1")
+    registry.users["session-2"] = make_user(2, session_string="session-2")
+    first = await manager.add_from_session_string(10, "session-1", AuthMethod.SESSION)
+    await manager.add_from_session_string(10, "session-2", AuthMethod.SESSION)
+
+    await manager.get_runtime(first["_id"]).disconnect()
+    assert manager.online_count() == 1
+
+    result = await manager.connect_all(only_disconnected=True)
+
+    assert result == {"total": 1, "online": 1, "failed": 0}
+    assert manager.online_count() == 2
+
+
+@pytest.mark.asyncio
 async def test_corrupt_session_sets_session_error():
     manager, repos, registry = build_manager()
     registry.users["session-1"] = make_user(1, session_string="session-1")

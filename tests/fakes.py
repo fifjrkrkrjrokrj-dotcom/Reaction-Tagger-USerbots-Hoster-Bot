@@ -154,6 +154,9 @@ class FakeAccountClient:
     async def get_me(self) -> AuthorizedUser:
         return self.registry.users[self.session_string]
 
+    def is_connected(self) -> bool:
+        return bool(self.connected and not self.disconnected)
+
     async def disconnect(self) -> None:
         self.disconnected = True
 

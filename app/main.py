@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import html
 import logging
 import secrets
 import shutil
@@ -53,20 +54,79 @@ logger = logging.getLogger(__name__)
 
 async def _restore_accounts(ctx: AppContext) -> None:
     try:
-        result = await ctx.accounts.connect_all()
-        await ctx.engine.start()
-        try:
-            await ctx.bot.send_message(
-                ctx.settings.owner_id,
-                "🔌 <b>ACCOUNTS RESTORED</b>\n\n"
-                f"Database: <code>{ctx.settings.database_name}</code>\n"
-                f"Accounts online: <b>{result['online']}</b> / {result['total']}\n"
-                f"Groups restored: <b>{await ctx.repos.groups.count(ctx.settings.owner_id)}</b>",
+        # Connect with a small stagger so 15 sessions do not hit Telegram in the
+        # same second.  Retry failures twice before giving up; the periodic
+        # health loop will keep retrying afterwards.
+        result = await ctx.accounts.connect_all(concurrency=5, stagger=0.2)
+        for attempt in range(2):
+            if result["failed"] == 0:
+                break
+            logger.info(
+                "retrying %s offline account(s) (attempt %s/2)",
+                result["failed"],
+                attempt + 1,
             )
+            await asyncio.sleep(3.0 * (attempt + 1))
+            result = await ctx.accounts.connect_all(
+                only_disconnected=True, concurrency=4, stagger=0.2
+            )
+
+        await ctx.engine.start()
+
+        accounts = await ctx.accounts.list_accounts(ctx.settings.owner_id)
+        online = sum(1 for account in accounts if account.get("status") == "online")
+        offline = [
+            account for account in accounts if account.get("status") != "online"
+        ]
+        lines = [
+            "🔌 <b>ACCOUNTS RESTORED</b>",
+            "",
+            f"Database: <code>{ctx.settings.database_name}</code>",
+            f"Accounts online: <b>{online}</b> / {len(accounts)}",
+            f"Reaction handlers: <b>{ctx.engine.handler_count}</b>",
+            f"Groups restored: <b>{await ctx.repos.groups.count(ctx.settings.owner_id)}</b>",
+        ]
+        if offline:
+            labels = ", ".join(
+                html.escape(str(account.get("label"))) for account in offline[:10]
+            )
+            lines.extend(
+                [
+                    "",
+                    f"⚠️ Offline: {labels}",
+                    "Use <b>RECONNECT ALL</b> in Accounts, or check their last error.",
+                ]
+            )
+        try:
+            await ctx.bot.send_message(ctx.settings.owner_id, "\n".join(lines))
         except Exception as exc:  # noqa: BLE001 - owner may not have started the bot
             logger.debug("startup notification failed: %s", type(exc).__name__)
     except Exception as exc:  # noqa: BLE001 - never crash polling
         logger.error("account restore failed: %s", type(exc).__name__)
+
+
+async def _account_health_loop(ctx: AppContext) -> None:
+    """Keep previously failed/disconnected sessions coming back online."""
+    while True:
+        try:
+            await asyncio.sleep(60)
+            if not ctx.settings.auto_connect_on_start:
+                continue
+            result = await ctx.accounts.connect_all(
+                only_disconnected=True, concurrency=4, stagger=0.2
+            )
+            if result["online"]:
+                logger.info(
+                    "health check reconnected %s account(s); %s online, %s reaction handler(s)",
+                    result["online"],
+                    ctx.accounts.online_count(),
+                    ctx.engine.handler_count,
+                )
+                await ctx.engine.refresh()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("account health loop error: %s", type(exc).__name__)
 
 
 async def _cleanup_loop(ctx: AppContext) -> None:
@@ -225,10 +285,11 @@ async def run() -> None:
         else:
             await engine.start()
         ctx.cleanup_task = asyncio.create_task(_cleanup_loop(ctx))
+        ctx.health_task = asyncio.create_task(_account_health_loop(ctx))
         logger.info("bot started for owner %s", settings.owner_id)
 
     async def on_shutdown(**_: object) -> None:
-        for task in (ctx.startup_task, ctx.cleanup_task):
+        for task in (ctx.startup_task, ctx.cleanup_task, ctx.health_task):
             if task is not None and not task.done():
                 task.cancel()
                 with suppress(asyncio.CancelledError):

@@ -40,6 +40,7 @@ def accounts_menu(accounts: Iterable[Dict[str, Any]]) -> InlineKeyboardMarkup:
                 f"acc:view:{account['_id']}",
             )
         )
+    builder.row(_button("🔄 RECONNECT ALL", "acc:reconnectall"))
     builder.row(_button("➕ ADD ACCOUNT", "acc:add"))
     builder.row(_button("⬅️ MAIN MENU", "menu:home"))
     return builder.as_markup()

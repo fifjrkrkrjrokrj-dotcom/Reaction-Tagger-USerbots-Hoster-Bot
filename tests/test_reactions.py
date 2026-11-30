@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import pytest
 from telethon.errors import FloodWaitError
+from telethon.tl import types
 
-from app.services.reactions import ReactionEngine, ReactionManager, message_link
+from app.services.reactions import (
+    ReactionEngine,
+    ReactionManager,
+    _TokenBucket,
+    is_real_user_sender,
+    message_link,
+)
 
 
 class FakeAccountClient:
@@ -82,9 +90,10 @@ class FakeRepos:
 def build_manager() -> tuple[ReactionManager, FakeRepos]:
     repos = FakeRepos()
     manager = ReactionManager(repos, repos.accounts)  # type: ignore[arg-type]
-    # Disable throttling for deterministic tests.
-    manager._min_interval = 0.0
-    manager._max_interval = 0.0
+    # Practically disable throttling for deterministic tests: a huge bucket
+    # whose single token refills within a millisecond.
+    manager._bucket_capacity = 1000.0
+    manager._bucket_refill_seconds = 0.001
     return manager, repos
 
 
@@ -207,6 +216,7 @@ async def test_flood_wait_sets_cooldown_and_does_not_hammer() -> None:
 
     assert first is False
     assert manager._cooldown_until["acc_1"] > time.monotonic()
+    assert manager._buckets["acc_1"].tokens == 0
     client.error = None
 
     second = await manager.handle_message(
@@ -215,3 +225,176 @@ async def test_flood_wait_sets_cooldown_and_does_not_hammer() -> None:
 
     assert second is False
     assert len(client.reactions) == 0
+
+
+def test_real_user_sender_filter_skips_bots_and_non_users() -> None:
+    bot = types.User(id=1, bot=True)
+    human = types.User(id=2, bot=False)
+
+    assert is_real_user_sender(bot, 1) is False
+    assert is_real_user_sender(human, 2) is True
+
+    # Channels and anonymous admins are not User entities.
+    assert is_real_user_sender(SimpleNamespace(bot=False), -100123) is False
+    # Without an entity, we cannot tell a bot from a human (both have positive
+    # IDs), so skip until get_sender() resolves the User entity.
+    assert is_real_user_sender(None, -100123) is False
+    assert is_real_user_sender(None, 2) is False
+    assert is_real_user_sender(None, None) is False
+    assert is_real_user_sender(types.User(id=777000, bot=False), 777000) is False
+    assert is_real_user_sender(types.User(id=3, bot=False, deleted=True), 3) is False
+
+
+@pytest.mark.asyncio
+async def test_token_bucket_allows_burst_then_throttles() -> None:
+    bucket = _TokenBucket(capacity=2, refill_seconds=60)
+
+    await bucket.acquire()
+    await bucket.acquire()
+    assert bucket.tokens == 0
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(bucket.acquire(), timeout=0.02)
+
+
+@pytest.mark.asyncio
+async def test_engine_registers_a_handler_for_every_connected_account() -> None:
+    accounts = FakeEngineAccounts()
+    for index in range(15):
+        account_id = f"acc_{index}"
+        accounts.docs[account_id] = {"_id": account_id, "enabled": True}
+        accounts._runtimes[account_id] = FakeRuntime()
+
+    engine = ReactionEngine(FakeReactionManager(), accounts)  # type: ignore[arg-type]
+    await engine.refresh()
+
+    assert engine.handler_count == 15
+    assert all(
+        len(runtime.client.handlers) == 1
+        for runtime in accounts._runtimes.values()
+    )
+
+
+class RecordingReactionManager:
+    def __init__(self) -> None:
+        self.calls: List[Any] = []
+
+    async def handle_message(self, *args: Any, **kwargs: Any) -> bool:
+        self.calls.append((args, kwargs))
+        return True
+
+
+@pytest.mark.asyncio
+async def test_engine_skips_bot_and_channel_messages() -> None:
+    accounts = FakeEngineAccounts()
+    accounts.docs["acc_1"] = {"_id": "acc_1", "enabled": True}
+    runtime = FakeRuntime()
+    accounts._runtimes["acc_1"] = runtime
+    manager = RecordingReactionManager()
+    engine = ReactionEngine(manager, accounts)  # type: ignore[arg-type]
+    await engine.refresh()
+    handler = runtime.client.handlers[0]
+
+    base = {
+        "is_private": False,
+        "chat_id": -1001234567890,
+        "message": SimpleNamespace(id=1, sender_id=555),
+        "chat": None,
+        "input_chat": None,
+    }
+
+    await handler(SimpleNamespace(**base, sender=types.User(id=555, bot=True)))
+    await asyncio.sleep(0)
+    assert manager.calls == []
+
+    await handler(SimpleNamespace(**base, sender=SimpleNamespace(bot=False)))
+    await asyncio.sleep(0)
+    assert manager.calls == []
+
+    await handler(SimpleNamespace(**base, sender=types.User(id=555, bot=False)))
+    await asyncio.sleep(0)
+    assert len(manager.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_engine_resolves_sender_via_get_sender_and_caches_bots() -> None:
+    accounts = FakeEngineAccounts()
+    accounts.docs["acc_1"] = {"_id": "acc_1", "enabled": True}
+    runtime = FakeRuntime()
+    accounts._runtimes["acc_1"] = runtime
+    manager = RecordingReactionManager()
+    engine = ReactionEngine(manager, accounts)  # type: ignore[arg-type]
+    # Verify refresh accepts account_id from AccountManager._notify_runtime_change.
+    await engine.refresh("acc_1")
+    handler = runtime.client.handlers[0]
+
+    bot_calls = 0
+
+    async def get_bot_sender():
+        nonlocal bot_calls
+        bot_calls += 1
+        return types.User(id=888, bot=True)
+
+    await handler(
+        SimpleNamespace(
+            is_private=False,
+            chat_id=-1001234567890,
+            message=SimpleNamespace(id=1, sender_id=888),
+            sender=None,
+            sender_id=888,
+            chat=None,
+            input_chat=None,
+            get_sender=get_bot_sender,
+        )
+    )
+    # Second message from the same bot should hit the cache without calling get_sender.
+    await handler(
+        SimpleNamespace(
+            is_private=False,
+            chat_id=-1001234567890,
+            message=SimpleNamespace(id=2, sender_id=888),
+            sender=None,
+            sender_id=888,
+            chat=None,
+            input_chat=None,
+            get_sender=get_bot_sender,
+        )
+    )
+    await asyncio.sleep(0)
+    assert bot_calls == 1
+    assert manager.calls == []
+
+    async def get_human_sender():
+        return types.User(id=999, bot=False)
+
+    await handler(
+        SimpleNamespace(
+            is_private=False,
+            chat_id=-1001234567890,
+            message=SimpleNamespace(id=3, sender_id=999),
+            sender=None,
+            sender_id=999,
+            chat=None,
+            input_chat=None,
+            get_sender=get_human_sender,
+        )
+    )
+    await asyncio.sleep(0)
+    assert len(manager.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_saved_log_floodwait_does_not_pause_reactions() -> None:
+    manager, repos = build_manager()
+    client = repos.accounts.client
+
+    async def fail_saved(text: str) -> None:
+        raise FloodWaitError(request=None, capture=300)
+
+    client.log_to_saved = fail_saved  # type: ignore[method-assign]
+
+    ok = await manager.handle_message(
+        "acc_1", -1001234567890, 10, None, 555, "loggroup", "Log Group"
+    )
+    assert ok is True
+    assert "acc_1" not in manager._cooldown_until

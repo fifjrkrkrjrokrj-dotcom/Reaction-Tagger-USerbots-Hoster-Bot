@@ -6,6 +6,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from telethon import TelegramClient, utils
+from telethon.errors import FloodWaitError, ReactionInvalidError
 from telethon.sessions import StringSession
 from telethon.tl import types
 from telethon.tl.functions.messages import SendReactionRequest
@@ -13,6 +14,7 @@ from telethon.tl.types import InputPeerChannel, InputPeerChat, InputPeerUser, Re
 
 from app.auth.gateway import AuthorizedUser, NotAuthorizedError
 from app.auth.telethon_gateway import APP_VERSION, DEVICE_MODEL, SYSTEM_VERSION
+from app.constants import DEFAULT_REACTION_EMOJIS
 
 logger = logging.getLogger(__name__)
 
@@ -79,9 +81,10 @@ class TelethonAccountClient:
                 StringSession(self._session_string),
                 self._api_id,
                 self._api_hash,
-                connection_retries=2,
+                connection_retries=-1,
                 request_retries=3,
-                retry_delay=2,
+                retry_delay=1,
+                auto_reconnect=True,
                 timeout=self._timeout,
                 flood_sleep_threshold=0,
                 device_model=DEVICE_MODEL,
@@ -90,11 +93,20 @@ class TelethonAccountClient:
                 lang_code="en",
                 system_lang_code="en",
             )
-        connected = await self._client.connect()
-        if not connected and not self._client.is_connected():
+        await self._client.connect()
+        if not self._client.is_connected():
             raise ConnectionError("could not connect to Telegram")
         if not await self._client.is_user_authorized():
             raise NotAuthorizedError("session is not authorized")
+        # StringSession starts with an empty entity cache; warming up dialogs
+        # populates channel/group access hashes so Telethon can resolve peers
+        # and recover from update gaps across all joined chats.
+        try:
+            await self._client.get_dialogs(limit=100)
+        except FloodWaitError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort cache warmup
+            logger.debug("dialog cache warmup skipped: %s", type(exc).__name__)
 
     async def get_me(self) -> AuthorizedUser:
         me = await self.client.get_me()
@@ -118,6 +130,23 @@ class TelethonAccountClient:
 
     def dc_id(self) -> Optional[int]:
         return getattr(self.client.session, "dc_id", None)
+
+    def is_connected(self) -> bool:
+        """Return whether the underlying Telethon connection is still alive."""
+        client = self._client
+        try:
+            return bool(client is not None and client.is_connected())
+        except Exception:  # noqa: BLE001 - a broken client counts as offline
+            return False
+
+    async def is_authorized(self) -> bool:
+        """Return whether this client is connected and the session is valid."""
+        if not self.is_connected():
+            return False
+        try:
+            return bool(await self.client.is_user_authorized())
+        except Exception:  # noqa: BLE001
+            return False
 
     async def resolve_chat(self, target: str | int) -> Dict[str, Any]:
         entity = await self.client.get_entity(target)
@@ -152,14 +181,31 @@ class TelethonAccountClient:
         else:
             input_peer = None
         if input_peer is None:
-            input_peer = await self.client.get_input_entity(int(chat_id))
-        await self.client(
-            SendReactionRequest(
-                peer=input_peer,
-                msg_id=int(message_id),
-                reaction=[ReactionEmoji(emoticon=str(emoji))],
-            )
-        )
+            try:
+                input_peer = await self.client.get_input_entity(int(chat_id))
+            except ValueError:
+                await self.client.get_dialogs(limit=50)
+                input_peer = await self.client.get_input_entity(int(chat_id))
+
+        candidates = [str(emoji)] + [
+            fallback for fallback in DEFAULT_REACTION_EMOJIS if fallback != str(emoji)
+        ]
+        last_exc: Optional[BaseException] = None
+        for candidate in candidates:
+            try:
+                await self.client(
+                    SendReactionRequest(
+                        peer=input_peer,
+                        msg_id=int(message_id),
+                        reaction=[ReactionEmoji(emoticon=candidate)],
+                    )
+                )
+                return
+            except ReactionInvalidError as exc:
+                last_exc = exc
+                continue
+        if last_exc is not None:
+            raise last_exc
 
     async def latest_message_id(
         self, peer: Optional[Dict[str, Any]], chat_id: int

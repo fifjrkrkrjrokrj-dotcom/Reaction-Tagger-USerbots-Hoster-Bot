@@ -10,7 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
+import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol
+
+from telethon.errors import FloodWaitError
 
 from app.auth.gateway import AuthorizedUser
 from app.constants import AccountStatus, AuthMethod
@@ -51,6 +55,10 @@ class AccountManager:
         self._runtimes: Dict[str, Any] = {}
         self._on_runtime_change = on_runtime_change
         self._lock = asyncio.Lock()
+        # Telegram asks for a wait after some connection floods; remember it so
+        # the periodic retry loop does not immediately make the wait longer.
+        self._connect_cooldown: Dict[str, float] = {}
+        self._max_connect_wait = 3600.0
 
     # -- registrar used by PhoneAuthService --------------------------------
     async def register_authorized(
@@ -188,6 +196,15 @@ class AccountManager:
             )
             return False
 
+        cooldown = self._connect_cooldown.get(account_id, 0.0)
+        if time.monotonic() < cooldown:
+            logger.info(
+                "account %s connect skipped: FloodWait cooldown %.0fs remaining",
+                account_id,
+                cooldown - time.monotonic(),
+            )
+            return False
+
         async with self._lock:
             existing = self._runtimes.pop(account_id, None)
         if existing is not None:
@@ -273,6 +290,12 @@ class AccountManager:
             except Exception:  # noqa: BLE001
                 pass
             status, message = self._status_for_error(exc)
+            if isinstance(exc, FloodWaitError):
+                wait = min(
+                    max(1.0, float(getattr(exc, "seconds", 60) or 60)),
+                    self._max_connect_wait,
+                )
+                self._connect_cooldown[account_id] = time.monotonic() + wait
             await self._repos.accounts.update_status(
                 account_id, status, last_error=message
             )
@@ -286,13 +309,33 @@ class AccountManager:
             )
             return False
 
-    async def connect_all(self) -> Dict[str, int]:
+    async def connect_all(
+        self,
+        *,
+        only_disconnected: bool = False,
+        concurrency: int = 3,
+        stagger: float = 0.0,
+    ) -> Dict[str, int]:
+        """Connect enabled accounts, optionally skipping healthy ones.
+
+        ``stagger`` adds a small random delay per account.  Keeping simultaneous
+        login bursts low is important on startup: Telegram can otherwise answer
+        a few of the 15 sessions with FloodWait and leave them offline.
+        """
         accounts = await self._repos.accounts.list_enabled()
-        semaphore = asyncio.Semaphore(3)
+        if only_disconnected:
+            accounts = [
+                account
+                for account in accounts
+                if not self._runtime_is_connected(str(account["_id"]))
+            ]
+        semaphore = asyncio.Semaphore(max(1, int(concurrency)))
         results: Dict[str, int] = {"total": len(accounts), "online": 0, "failed": 0}
 
         async def worker(account: Dict[str, Any]) -> None:
             async with semaphore:
+                if stagger > 0:
+                    await asyncio.sleep(random.uniform(0.0, float(stagger)))
                 try:
                     ok = await self.connect_account(account)
                 except Exception as exc:  # noqa: BLE001 - one bad account must not stop the rest
@@ -309,11 +352,32 @@ class AccountManager:
 
         await asyncio.gather(*(worker(account) for account in accounts), return_exceptions=True)
         logger.info(
-            "account restore finished: %s/%s online",
+            "account restore finished: %s/%s online (attempted %s)",
             results["online"],
+            self.online_count(),
             results["total"],
         )
         return results
+
+    def _runtime_is_connected(self, account_id: str) -> bool:
+        runtime = self._runtimes.get(str(account_id))
+        if runtime is None:
+            return False
+        checker = getattr(runtime, "is_connected", None)
+        if checker is None:
+            # Test doubles and very old runtimes do not expose a health check.
+            return True
+        try:
+            return bool(checker())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def online_count(self) -> int:
+        return sum(
+            1
+            for account_id in list(self._runtimes)
+            if self._runtime_is_connected(account_id)
+        )
 
     async def disconnect_account(self, owner_id: int, account_id: str) -> bool:
         account = await self._repos.accounts.get(owner_id, account_id)
@@ -401,7 +465,7 @@ class AccountManager:
         try:
             await self._on_runtime_change(account_id)
         except Exception as exc:  # noqa: BLE001 - engine refresh must not break
-            logger.debug("runtime change listener failed: %s", type(exc).__name__)
+            logger.warning("runtime change listener failed: %s", type(exc).__name__)
 
     async def _log(
         self, owner_id: int, action: str, detail: str, meta: Optional[dict] = None
@@ -424,10 +488,15 @@ class AccountManager:
                 AccountStatus.SESSION_ERROR,
                 "The session is no longer authorized. Add the account again.",
             )
+        if isinstance(exc, FloodWaitError):
+            return (
+                AccountStatus.ERROR,
+                f"Telegram asked to wait {int(getattr(exc, 'seconds', 0) or 0)}s. Will retry automatically.",
+            )
         if isinstance(exc, (ConnectionError, OSError, asyncio.TimeoutError, TimeoutError)):
             return (
                 AccountStatus.ERROR,
-                "Could not reach Telegram. The account will retry on the next restart.",
+                "Could not reach Telegram. The account will be retried automatically.",
             )
         return (
             AccountStatus.ERROR,
@@ -441,6 +510,11 @@ class AccountManager:
             return message
         if isinstance(exc, ValueError):
             return "The uploaded file is not a valid Telethon session."
+        if isinstance(exc, FloodWaitError):
+            return (
+                AccountStatus.ERROR,
+                f"Telegram asked to wait {int(getattr(exc, 'seconds', 0) or 0)}s. Will retry automatically.",
+            )
         if isinstance(exc, (ConnectionError, OSError, asyncio.TimeoutError, TimeoutError)):
             return "Could not reach Telegram to verify this session. Try again."
         return "Telegram rejected this session. Make sure it is authorized."

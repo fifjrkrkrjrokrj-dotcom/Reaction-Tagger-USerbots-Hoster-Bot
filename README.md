@@ -384,12 +384,18 @@ uses the Atlas URI from `.env` and refuses to fall back to local storage.
   - manual **TEST REACTION** (requires an added group)
 - Every account reacts in every group/channel it has joined. Only one-to-one
   private chats are skipped.
+- Only messages sent by a **real user** are considered. Bot messages, channel
+  posts and anonymous-admin posts are ignored.
 - Per account, the same sender is reacted to at most once per cycle, so reactions
   spread across as many different users as possible.
-- Reactions are serialised per account with a 6-10 second random interval and a
-  short jitter. This keeps request rates low enough to avoid FloodWait.
-- If Telegram still returns FloodWait, that account pauses reactions for the
-  requested time instead of retrying aggressively.
+- Each account uses its own token bucket: a short burst of 3 reactions is
+  immediate, then it settles at one reaction per 2 seconds (30/minute) with a
+  small jitter. This is fast enough to react to new posts promptly while staying
+  at the commonly observed Telegram reaction ceiling.
+- If Telegram returns FloodWait, that account drains its bucket and pauses
+  reactions for the requested time instead of retrying aggressively.
+- Failed or disconnected sessions are retried automatically on startup and
+  every 5 minutes. The **ACCOUNTS** screen also has a **RECONNECT ALL** button.
 - Each successful reaction is logged to that same account's **Saved Messages**
   with the message link, group name and emoji used.
 - The optional **GROUPS** section can still be used to inspect or test a group,

@@ -49,6 +49,21 @@ async def show_accounts(callback: CallbackQuery, ctx: AppContext) -> None:
     await safe_answer(callback)
 
 
+@router.callback_query(F.data == "acc:reconnectall")
+async def reconnect_all_accounts(callback: CallbackQuery, ctx: AppContext) -> None:
+    owner_id = int(callback.from_user.id)
+    await safe_answer(callback, "Reconnecting all accounts...")
+    result = await ctx.accounts.connect_all(concurrency=2, stagger=0.5)
+    await refresh_engine(ctx)
+    text, keyboard = await accounts_view(ctx, owner_id)
+    online = ctx.accounts.online_count()
+    summary = (
+        f"\n\n🔄 Reconnect finished: <b>{online}</b> online"
+        f" · {result['failed']} failed."
+    )
+    await edit_or_send(callback.message, text + summary, keyboard)
+
+
 @router.callback_query(F.data == "acc:add")
 async def show_add_menu(callback: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
     # Navigating back to the add menu abandons any half-finished login so its

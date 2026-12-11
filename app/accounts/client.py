@@ -85,6 +85,7 @@ class TelethonAccountClient:
                 request_retries=3,
                 retry_delay=1,
                 auto_reconnect=True,
+                catch_up=True,
                 timeout=self._timeout,
                 flood_sleep_threshold=0,
                 device_model=DEVICE_MODEL,
@@ -98,6 +99,42 @@ class TelethonAccountClient:
             raise ConnectionError("could not connect to Telegram")
         if not await self._client.is_user_authorized():
             raise NotAuthorizedError("session is not authorized")
+        await self._warm_entity_cache()
+
+    async def _warm_entity_cache(self, limit: int = 200) -> None:
+        """Populate the entity cache so groups/channels can be resolved.
+
+        A ``StringSession`` always starts with an empty entity cache.  Telethon
+        needs the cached ``access_hash`` to build the ``InputPeer`` it sends a
+        reaction with; when the cache is cold the request fails and the reaction
+        is silently lost.  Warming the cache once per connect is what makes
+        reactions work reliably for private supergroups and channels.  This is
+        best effort: a FloodWait or transient error is logged and never breaks
+        the connection.
+        """
+        client = self._client
+        if client is None:
+            return
+        try:
+            await client.get_dialogs(limit=int(limit))
+            logger.debug("entity cache warmed")
+        except FloodWaitError as exc:
+            logger.warning(
+                "entity cache warm-up hit FloodWait (%ss); peers will be "
+                "resolved on demand",
+                getattr(exc, "seconds", 0),
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort
+            logger.debug("entity cache warm-up skipped: %s", type(exc).__name__)
+
+    async def _resolve_input_peer(self, chat_id: int) -> Any:
+        """Resolve an ``InputPeer`` for ``chat_id``, refreshing the cache on miss."""
+        try:
+            return await self.client.get_input_entity(int(chat_id))
+        except ValueError:
+            # Entity cache miss: refresh it once, then retry.
+            await self._warm_entity_cache()
+            return await self.client.get_input_entity(int(chat_id))
 
     async def get_me(self) -> AuthorizedUser:
         me = await self.client.get_me()
@@ -172,7 +209,7 @@ class TelethonAccountClient:
         else:
             input_peer = None
         if input_peer is None:
-            input_peer = await self.client.get_input_entity(int(chat_id))
+            input_peer = await self._resolve_input_peer(int(chat_id))
 
         target_emoji = str(emoji)
         try:
@@ -201,7 +238,7 @@ class TelethonAccountClient:
     ) -> Optional[int]:
         input_peer = build_input_peer(peer)
         if input_peer is None:
-            input_peer = await self.client.get_input_entity(int(chat_id))
+            input_peer = await self._resolve_input_peer(int(chat_id))
         messages = await self.client.get_messages(input_peer, limit=1)
         if messages:
             return int(messages[0].id)

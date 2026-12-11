@@ -61,6 +61,11 @@ class FakeAccounts:
         return self.client if account_id == "acc_1" else None
 
 
+class FakeGroups:
+    async def get_by_chat(self, owner_id: int, chat_id: int):
+        return None
+
+
 class FakeReactionSettings:
     async def get(self, owner_id: int, group_id: str):
         return None
@@ -82,6 +87,7 @@ class FakeActivityLogs:
 class FakeRepos:
     def __init__(self) -> None:
         self.accounts = FakeAccounts(FakeAccountClient())
+        self.groups = FakeGroups()
         self.reaction_settings = FakeReactionSettings()
         self.reaction_history = FakeReactionHistory()
         self.activity_logs = FakeActivityLogs()

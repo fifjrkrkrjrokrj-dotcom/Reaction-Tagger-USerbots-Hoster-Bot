@@ -150,15 +150,19 @@ class ReactionManager:
         # Per-account rate limiting plus per-chat "one reaction per sender per
         # cycle" tracking.  A burst of 3 reactions is allowed immediately, then
         # each account settles at one reaction per 2.0 seconds (30/minute),
-        # matching Telegram's safe rate limit for userbot reactions.
+        # matching Telegram's safe rate limit for userbot reactions.  The cycle
+        # is short (5 minutes) so the same member can be reacted to again soon
+        # instead of being blocked for a full hour, which used to starve small
+        # groups of reactions.
         self._bucket_capacity = 3.0
         self._bucket_refill_seconds = 2.0
         self._max_flood_wait = 3600.0
-        self._cycle_seconds = 3600.0
+        self._cycle_seconds = 300.0
         self._max_cycle_users = 5000
         self._cache_ttl = 30.0
         self._account_cache: dict[str, tuple[float, Optional[Dict[str, Any]]]] = {}
         self._settings_cache: dict[tuple[int, str], tuple[float, Dict[str, Any]]] = {}
+        self._group_cache: dict[tuple[int, int], tuple[float, Optional[str]]] = {}
         self._reacted_users: dict[str, set[int]] = {}
         self._cycle_started: dict[str, float] = {}
         self._buckets: dict[str, _TokenBucket] = {}
@@ -174,6 +178,26 @@ class ReactionManager:
         doc = await self._repos.accounts.get_any(account_id)
         self._account_cache[account_id] = (now, doc)
         return doc
+
+    async def _settings_group_id(self, owner_id: int, chat_id: int) -> str:
+        """Return the reaction-settings key for a chat.
+
+        Reaction settings are edited per registered group and stored under the
+        group document id.  Auto-reactions fire for every chat an account can
+        see, so most chats are not registered; those fall back to the numeric
+        chat id and simply use the default settings.  Without this lookup the
+        menu controls (enable/disable, emojis, probability, delay) never reached
+        the live reaction engine.
+        """
+        key = (int(owner_id), int(chat_id))
+        now = time.monotonic()
+        cached = self._group_cache.get(key)
+        if cached is not None and (now - cached[0]) < self._cache_ttl:
+            return cached[1] or str(chat_id)
+        doc = await self._repos.groups.get_by_chat(int(owner_id), int(chat_id))
+        group_id = str(doc["_id"]) if doc else None
+        self._group_cache[key] = (now, group_id)
+        return group_id or str(chat_id)
 
     async def settings(self, owner_id: int, group_id: str) -> Dict[str, Any]:
         key = (int(owner_id), str(group_id))
@@ -355,7 +379,8 @@ class ReactionManager:
                     reacted.clear()
                     self._cycle_started[cycle_key] = now
 
-            settings = await self.settings(owner_id, str(chat_id))
+            group_id = await self._settings_group_id(owner_id, int(chat_id))
+            settings = await self.settings(owner_id, group_id)
             if not settings.get("enabled", True):
                 return False
             if random.random() > float(settings.get("probability", 1.0)):
@@ -409,7 +434,7 @@ class ReactionManager:
                 self._record(
                     owner_id,
                     account_id,
-                    str(chat_id),
+                    group_id,
                     int(chat_id),
                     int(message_id),
                     emoji,
@@ -428,7 +453,7 @@ class ReactionManager:
                 self._record(
                     owner_id,
                     account_id,
-                    str(chat_id),
+                    group_id,
                     int(chat_id),
                     int(message_id),
                     emoji,
@@ -440,7 +465,7 @@ class ReactionManager:
             self._record(
                 owner_id,
                 account_id,
-                str(chat_id),
+                group_id,
                 int(chat_id),
                 int(message_id),
                 emoji,
@@ -661,7 +686,7 @@ class ReactionEngine:
                         ).total_seconds()
                     except (TypeError, ValueError):
                         age = 0.0
-                    if age > 60:
+                    if age > 300:
                         return
 
                 sender_id = getattr(event, "sender_id", None)
@@ -698,11 +723,15 @@ class ReactionEngine:
                                 sender = await get_sender()
                             except Exception:  # noqa: BLE001
                                 sender = None
-                        human = is_real_user_sender(sender, uid)
                         if sender is not None:
+                            human = is_real_user_sender(sender, uid)
                             self._cache_sender_kind(uid, human)
-                        if not human:
-                            return
+                            if not human:
+                                return
+                        # The entity could not be resolved, but a positive user
+                        # id that is not a known service account is a real
+                        # person in the vast majority of cases.  React instead
+                        # of silently dropping the message.
                 else:
                     return
 

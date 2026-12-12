@@ -9,8 +9,15 @@ from telethon import TelegramClient, utils
 from telethon.errors import FloodWaitError, ReactionInvalidError
 from telethon.sessions import StringSession
 from telethon.tl import types
-from telethon.tl.functions.messages import SendReactionRequest
-from telethon.tl.types import InputPeerChannel, InputPeerChat, InputPeerUser, ReactionEmoji
+from telethon.tl.functions.channels import GetFullChannelRequest
+from telethon.tl.functions.messages import GetFullChatRequest, SendReactionRequest
+from telethon.tl.types import (
+    ChatReactionsSome,
+    InputPeerChannel,
+    InputPeerChat,
+    InputPeerUser,
+    ReactionEmoji,
+)
 
 from app.auth.gateway import AuthorizedUser, NotAuthorizedError
 from app.auth.telethon_gateway import APP_VERSION, DEVICE_MODEL, SYSTEM_VERSION
@@ -68,6 +75,9 @@ class TelethonAccountClient:
         self._api_hash = str(api_hash)
         self._timeout = int(timeout)
         self._client: Optional[TelegramClient] = None
+        # Reactions each chat actually accepts.  ``None`` means "unrestricted or
+        # unknown", in which case the default emoji set is used.
+        self._reaction_choices: Dict[int, Optional[List[str]]] = {}
 
     @property
     def client(self) -> TelegramClient:
@@ -222,30 +232,73 @@ class TelethonAccountClient:
         """Write a log entry to this account's own Saved Messages chat."""
         await self.client.send_message("me", text, link_preview=False)
 
-    async def _send_reaction_once(
+    async def _allowed_reactions(
+        self, input_peer: Any, chat_id: int
+    ) -> Optional[List[str]]:
+        """Return the emojis ``chat_id`` accepts, or ``None`` when unrestricted.
+
+        Telegram rejects a reaction with ``ReactionInvalidError`` when the chat
+        restricts reactions to a custom set.  Reading that set once per chat and
+        caching it lets us retry with an emoji the chat actually allows instead
+        of blindly falling back to 👍, which a custom set usually rejects too.
+        """
+        key = int(chat_id)
+        try:
+            return self._reaction_choices[key]
+        except KeyError:
+            pass
+
+        available = None
+        try:
+            if isinstance(input_peer, InputPeerChannel):
+                full = await self.client(GetFullChannelRequest(channel=input_peer))
+                available = getattr(full.full_chat, "available_reactions", None)
+            elif isinstance(input_peer, InputPeerChat):
+                full = await self.client(GetFullChatRequest(chat_id=input_peer.chat_id))
+                available = getattr(full.full_chat, "available_reactions", None)
+        except Exception as exc:  # noqa: BLE001 - best effort, fall back below
+            logger.debug(
+                "could not read allowed reactions for chat %s: %s",
+                chat_id,
+                type(exc).__name__,
+            )
+
+        emojis: Optional[List[str]] = None
+        if isinstance(available, ChatReactionsSome):
+            emojis = [
+                reaction.emoticon
+                for reaction in available.reactions
+                if isinstance(reaction, ReactionEmoji)
+            ] or None
+        self._reaction_choices[key] = emojis
+        return emojis
+
+    async def _call_send_reaction(
         self, input_peer: Any, message_id: int, emoji: str
     ) -> None:
-        try:
-            await self.client(
-                SendReactionRequest(
-                    peer=input_peer,
-                    msg_id=int(message_id),
-                    reaction=[ReactionEmoji(emoticon=emoji)],
-                )
+        await self.client(
+            SendReactionRequest(
+                peer=input_peer,
+                msg_id=int(message_id),
+                reaction=[ReactionEmoji(emoticon=emoji)],
             )
+        )
+
+    async def _send_reaction_once(
+        self, input_peer: Any, chat_id: int, message_id: int, emoji: str
+    ) -> None:
+        try:
+            await self._call_send_reaction(input_peer, message_id, emoji)
         except ReactionInvalidError:
-            # If the specific emoji is not allowed in this group, try the
-            # universal 👍 fallback once.
-            if emoji != "👍":
-                await self.client(
-                    SendReactionRequest(
-                        peer=input_peer,
-                        msg_id=int(message_id),
-                        reaction=[ReactionEmoji(emoticon="👍")],
-                    )
-                )
-            else:
+            allowed = await self._allowed_reactions(input_peer, chat_id)
+            alternatives = [
+                candidate
+                for candidate in (allowed or list(DEFAULT_REACTION_EMOJIS))
+                if candidate != emoji
+            ]
+            if not alternatives:
                 raise
+            await self._call_send_reaction(input_peer, message_id, alternatives[0])
 
     async def send_reaction(
         self,
@@ -268,7 +321,9 @@ class TelethonAccountClient:
 
         if stored_peer is not None:
             try:
-                await self._send_reaction_once(stored_peer, int(message_id), target_emoji)
+                await self._send_reaction_once(
+                    stored_peer, int(chat_id), int(message_id), target_emoji
+                )
                 return
             except FloodWaitError:
                 raise
@@ -279,7 +334,9 @@ class TelethonAccountClient:
                 )
 
         input_peer = await self._resolve_input_peer(int(chat_id))
-        await self._send_reaction_once(input_peer, int(message_id), target_emoji)
+        await self._send_reaction_once(
+            input_peer, int(chat_id), int(message_id), target_emoji
+        )
 
     async def latest_message_id(
         self, peer: Optional[Dict[str, Any]], chat_id: int

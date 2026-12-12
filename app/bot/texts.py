@@ -401,25 +401,30 @@ def stats_text(stats: Dict[str, Any], diagnostics: Optional[Dict[str, Any]] = No
     return "\n".join(lines)
 
 
-# Friendly labels for every reaction-pipeline counter, in display order.
+# Friendly labels for every reaction-pipeline counter, in display order.  The
+# most actionable counters come first because the panel only shows the first 14
+# non-zero ones.
 _DIAG_LABELS = {
     "seen": "Messages received",
     "queued": "Matched messages",
     "sent": "Reactions sent",
     "failed": "Telegram rejected",
     "floodwait": "FloodWait pauses",
-    "skip:too_old": "Skipped · too old",
-    "skip:duplicate_sender": "Skipped · same sender",
     "skip:cooldown": "Skipped · account cooling",
+    "skip:chat_cooldown": "Skipped · chat cooling",
+    "skip:forbidden_chat": "Skipped · cannot post",
+    "skip:rate_limited": "Skipped · rate limited",
+    "skip:duplicate_sender": "Skipped · same sender",
+    "skip:not_human": "Skipped · bots",
+    "skip:private": "Skipped · private chats",
+    "skip:too_old": "Skipped · too old",
     "skip:account": "Skipped · account off",
     "skip:no_client": "Skipped · not connected",
     "skip:group_disabled": "Skipped · group disabled",
     "skip:probability": "Skipped · probability",
     "skip:channel_post": "Skipped · channel posts",
     "skip:anonymous": "Skipped · anonymous admin",
-    "skip:not_human": "Skipped · bots",
     "skip:service": "Skipped · service msgs",
-    "skip:private": "Skipped · private chats",
     "skip:outgoing": "Skipped · own messages",
     "skip:no_sender": "Skipped · no sender",
     "skip:no_chat": "Skipped · no chat",

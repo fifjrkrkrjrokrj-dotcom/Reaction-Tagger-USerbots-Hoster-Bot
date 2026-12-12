@@ -11,7 +11,11 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from telethon import events
-from telethon.errors import FloodWaitError
+from telethon.errors import (
+    ChatWriteForbiddenError,
+    FloodWaitError,
+    UserBannedInChannelError,
+)
 from telethon.tl import types
 
 from app.accounts.manager import AccountManager
@@ -60,6 +64,28 @@ class _TokenBucket:
                     return
                 wait = (1.0 - self.tokens) / self.refill_rate
                 await asyncio.sleep(max(0.01, wait))
+
+    async def try_acquire(self) -> bool:
+        """Take a token if one is free, without ever waiting for it.
+
+        The reaction path must not wait for a token: a waiting task holds the
+        account lock, a backlog of queued messages grows behind it, and every
+        message that finally runs is either reacted to minutes later or skipped
+        in bulk the moment Telegram answers with a FloodWait.  Dropping the
+        message instead keeps the engine bounded and the account rate safe.
+        """
+        async with self._lock:
+            now = time.monotonic()
+            elapsed = now - self.updated
+            if elapsed > 0:
+                self.tokens = min(
+                    self.capacity, self.tokens + elapsed * self.refill_rate
+                )
+                self.updated = now
+            if self.tokens >= 1.0:
+                self.tokens -= 1.0
+                return True
+            return False
 
     def drain(self) -> None:
         """Remove all tokens (used after Telegram asks us to slow down)."""
@@ -173,15 +199,22 @@ class ReactionManager:
         self._repos = repos
         self._accounts = accounts
         self.diag = ReactionDiagnostics()
-        # Per-account rate limiting plus per-chat "one reaction per sender per
-        # cycle" tracking.  A burst of 3 reactions is allowed immediately, then
-        # each account settles at one reaction per 2.0 seconds (30/minute),
-        # matching Telegram's safe rate limit for userbot reactions.  The cycle
-        # is short (5 minutes) so the same member can be reacted to again soon
-        # instead of being blocked for a full hour, which used to starve small
-        # groups of reactions.
-        self._bucket_capacity = 3.0
-        self._bucket_refill_seconds = 2.0
+        # Per-account hard cap.  Telegram does not publish an exact reaction
+        # limit, but the safe userbot rate measured by the community is around
+        # 20-30 reactions per minute per account.  We stay at the low end: a
+        # burst of 2 reactions is allowed immediately, then a token refills
+        # every 3 seconds (20/minute).  Going above this is what produced the
+        # endless FLOOD_WAIT:3/4/5 loop that starved every reaction.
+        self._max_reactions_per_minute = 20.0
+        self._bucket_capacity = 2.0
+        self._bucket_refill_seconds = 60.0 / self._max_reactions_per_minute
+        # A single busy group must not consume an account's whole budget, and
+        # several accounts watching the same group must not react 10 times to
+        # the same message.  One reaction per chat per window covers both.
+        self._chat_cooldown_seconds = 15.0
+        # Chats the account cannot post in (ChatWriteForbidden / banned) are
+        # parked instead of retried on every single message.
+        self._forbidden_ttl = 1800.0
         self._max_flood_wait = 3600.0
         self._cycle_seconds = 300.0
         self._max_cycle_users = 5000
@@ -195,6 +228,8 @@ class ReactionManager:
         self._cycle_started: dict[str, float] = {}
         self._buckets: dict[str, _TokenBucket] = {}
         self._cooldown_until: dict[str, float] = {}
+        self._chat_reacted: dict[tuple[int, int], float] = {}
+        self._forbidden_chats: dict[tuple[str, int], float] = {}
         self._account_locks: dict[str, asyncio.Lock] = {}
         self._record_tasks: Set[asyncio.Task] = set()
 
@@ -389,6 +424,18 @@ class ReactionManager:
                 )
                 return False
 
+            # Chats this account has already been refused in (not a member, or
+            # posting restricted) are parked for a while.  Retrying them on
+            # every message burned the whole reaction budget and produced
+            # thousands of ChatWriteForbiddenError rows.
+            forbidden_key = (account_id, int(chat_id))
+            forbidden_until = self._forbidden_chats.get(forbidden_key, 0.0)
+            if forbidden_until:
+                if now < forbidden_until:
+                    self.diag.bump("skip:forbidden_chat")
+                    return False
+                self._forbidden_chats.pop(forbidden_key, None)
+
             # Distinct-user coverage: react to a sender at most once per cycle.
             # This spreads reactions across as many users as possible instead of
             # hammering the same person, which is what triggers FloodWait.
@@ -408,6 +455,15 @@ class ReactionManager:
                 if len(reacted) >= self._max_cycle_users:
                     reacted.clear()
                     self._cycle_started[cycle_key] = now
+
+            # One reaction per chat per window.  Without this a single busy
+            # group (or ten accounts watching the same group) could spend the
+            # whole per-account budget on the same conversation.
+            chat_key = (owner_id, int(chat_id))
+            last_chat_reaction = self._chat_reacted.get(chat_key, 0.0)
+            if last_chat_reaction and (now - last_chat_reaction) < self._chat_cooldown_seconds:
+                self.diag.bump("skip:chat_cooldown")
+                return False
 
             group = await self._group_doc(owner_id, int(chat_id))
             group_id = str(group["_id"]) if group else str(chat_id)
@@ -431,9 +487,11 @@ class ReactionManager:
             if peer is None and group is not None:
                 peer = group.get("peer")
 
-            # Per-account token bucket: the first few reactions are immediate,
-            # then the account settles into a steady rate.  Holding the account
-            # lock while waiting guarantees the bucket is actually respected.
+            # Per-account hard cap.  Non-blocking on purpose: waiting for a
+            # token would hold the account lock and let a backlog of messages
+            # pile up, and every one of them would then be dropped in bulk when
+            # Telegram answers with a FloodWait.  Dropping the excess message
+            # right here keeps the account inside its safe rate instead.
             bucket = self._buckets.get(account_id)
             if (
                 bucket is None
@@ -444,7 +502,9 @@ class ReactionManager:
                     self._bucket_capacity, self._bucket_refill_seconds
                 )
                 self._buckets[account_id] = bucket
-            await bucket.acquire()
+            if not await bucket.try_acquire():
+                self.diag.bump("skip:rate_limited")
+                return False
 
             delay = float(settings.get("delay_seconds", 0) or 0)
             if delay > 0:
@@ -452,10 +512,12 @@ class ReactionManager:
             # Small jitter prevents multiple accounts from hitting Telegram at the exact same millisecond.
             await asyncio.sleep(random.uniform(0.1, 0.5))
 
-            # Mark this sender as covered before the network call, so concurrent
-            # messages cannot bypass the distinct-user rule.
+            # Mark this sender and this chat as covered before the network call,
+            # so concurrent messages (including from other accounts watching the
+            # same group) cannot bypass the distinct-user and chat rules.
             if sender_id is not None:
                 reacted.add(sender_id)
+            self._chat_reacted[chat_key] = time.monotonic()
 
             emojis = list(settings.get("emojis") or DEFAULT_REACTION_EMOJIS)
             emoji = random.choice(emojis)
@@ -487,6 +549,35 @@ class ReactionManager:
                     "account %s hit FloodWait; pausing reactions for %.0fs",
                     account_id,
                     wait,
+                )
+                return False
+            except (ChatWriteForbiddenError, UserBannedInChannelError) as exc:
+                # The account is not allowed to post in this chat (not a member,
+                # posting restricted, or banned).  No amount of retrying fixes
+                # that, so park the chat for this account and stop spending the
+                # reaction budget on it.
+                if sender_id is not None:
+                    reacted.discard(sender_id)
+                self._forbidden_chats[forbidden_key] = (
+                    time.monotonic() + self._forbidden_ttl
+                )
+                self.diag.bump("skip:forbidden_chat")
+                self._record(
+                    owner_id,
+                    account_id,
+                    group_id,
+                    int(chat_id),
+                    int(message_id),
+                    emoji,
+                    "failed",
+                    type(exc).__name__,
+                )
+                logger.info(
+                    "account %s cannot post in chat %s (%s); parked for %.0fs",
+                    account_id,
+                    chat_id,
+                    type(exc).__name__,
+                    self._forbidden_ttl,
                 )
                 return False
             except Exception as exc:  # noqa: BLE001

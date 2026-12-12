@@ -8,9 +8,16 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import pytest
-from telethon.errors import FloodWaitError
+from telethon.errors import (
+    ChatWriteForbiddenError,
+    FloodWaitError,
+    ReactionInvalidError,
+)
 from telethon.tl import types
+from telethon.tl.functions.channels import GetFullChannelRequest
+from telethon.tl.functions.messages import SendReactionRequest
 
+from app.accounts.client import TelethonAccountClient
 from app.services.reactions import (
     ReactionEngine,
     ReactionManager,
@@ -502,3 +509,104 @@ async def test_engine_diagnostics_merges_manager_counters() -> None:
     assert diagnostics["counters"]["seen"] == 1
     assert diagnostics["counters"]["queued"] == 1
     assert diagnostics["counters"]["sent"] == 1
+
+
+@pytest.mark.asyncio
+async def test_second_sender_in_the_same_chat_hits_the_chat_cooldown() -> None:
+    manager, repos = build_manager()
+    client = repos.accounts.client
+
+    first = await manager.handle_message(
+        "acc_1", -1001234567890, 1, None, 555, "loggroup", "Log Group"
+    )
+    second = await manager.handle_message(
+        "acc_1", -1001234567890, 2, None, 777, "loggroup", "Log Group"
+    )
+
+    assert first is True
+    assert second is False
+    assert len(client.reactions) == 1
+    assert manager.diag.snapshot()["counters"]["skip:chat_cooldown"] == 1
+
+
+@pytest.mark.asyncio
+async def test_messages_are_dropped_once_the_account_rate_is_exhausted() -> None:
+    manager, repos = build_manager()
+    # One reaction, then no token for an hour: the second message must be
+    # dropped instead of queued behind a waiting task.
+    manager._bucket_capacity = 1.0
+    manager._bucket_refill_seconds = 3600.0
+    client = repos.accounts.client
+
+    first = await manager.handle_message(
+        "acc_1", -1001234567890, 1, None, 555, "loggroup", "Log Group"
+    )
+    second = await manager.handle_message(
+        "acc_1", -1000987654321, 2, None, 777, "othergroup", "Other Group"
+    )
+
+    assert first is True
+    assert second is False
+    assert len(client.reactions) == 1
+    assert manager.diag.snapshot()["counters"]["skip:rate_limited"] == 1
+
+
+@pytest.mark.asyncio
+async def test_write_forbidden_chat_is_parked_and_skipped() -> None:
+    manager, repos = build_manager()
+    client = repos.accounts.client
+    client.error = ChatWriteForbiddenError(request=None)
+
+    first = await manager.handle_message(
+        "acc_1", -1001234567890, 1, None, 555, "loggroup", "Log Group"
+    )
+    assert first is False
+    assert ("acc_1", -1001234567890) in manager._forbidden_chats
+
+    # Even though the account would now succeed, the chat stays parked so the
+    # reaction budget is not spent on a chat we cannot post in.
+    client.error = None
+    second = await manager.handle_message(
+        "acc_1", -1001234567890, 2, None, 777, "loggroup", "Log Group"
+    )
+
+    assert second is False
+    assert client.reactions == []
+    # One for the refusal that parked the chat, one for the message skipped
+    # because the chat is parked.
+    assert manager.diag.snapshot()["counters"]["skip:forbidden_chat"] == 2
+
+
+@pytest.mark.asyncio
+async def test_invalid_reaction_retries_with_an_emoji_the_chat_allows() -> None:
+    client = TelethonAccountClient("session-string", 1, "hash")
+    sent: List[str] = []
+
+    class FakeTelegramClient:
+        def __init__(self) -> None:
+            self.send_attempts = 0
+
+        async def __call__(self, request: Any) -> Any:
+            if isinstance(request, SendReactionRequest):
+                self.send_attempts += 1
+                if self.send_attempts == 1:
+                    raise ReactionInvalidError(request=None)
+                sent.append(request.reaction[0].emoticon)
+                return None
+            if isinstance(request, GetFullChannelRequest):
+                return SimpleNamespace(
+                    full_chat=SimpleNamespace(
+                        available_reactions=types.ChatReactionsSome(
+                            reactions=[types.ReactionEmoji(emoticon="🔥")]
+                        )
+                    )
+                )
+            raise AssertionError(f"unexpected request: {request!r}")
+
+    client._client = FakeTelegramClient()  # type: ignore[assignment]
+
+    await client._send_reaction_once(
+        types.InputPeerChannel(123, 456), -1001234567890, 7, "👍"
+    )
+
+    assert sent == ["🔥"]

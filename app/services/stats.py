@@ -48,6 +48,7 @@ class StatsService:
         groups = await self._repos.groups.count(owner_id)
         assignments = await self._repos.assignments.count(owner_id)
         reactions = await self._repos.reaction_history.stats(owner_id)
+        failures = await self._repos.reaction_history.failure_reasons(owner_id, 6)
         logins = await self._repos.login_history.stats(owner_id)
         activity = await self._repos.activity_logs.recent(owner_id, 5)
         return {
@@ -60,6 +61,7 @@ class StatsService:
             "groups": groups,
             "assignments": assignments,
             "reactions": reactions,
+            "reaction_failures": failures,
             "logins": logins,
             "activity": activity,
             "uptime": format_duration(self.uptime_seconds),

@@ -451,3 +451,54 @@ async def test_group_settings_are_read_by_group_document_id() -> None:
 
     assert ok is False
     assert client.reactions == []
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_count_sent_and_skipped_reactions() -> None:
+    manager, _ = build_manager()
+
+    await manager.handle_message(
+        "acc_1", -1001234567890, 1, None, 555, "loggroup", "Log Group"
+    )
+    # Same sender in the same cycle is skipped.
+    await manager.handle_message(
+        "acc_1", -1001234567890, 2, None, 555, "loggroup", "Log Group"
+    )
+
+    counters = manager.diag.snapshot()["counters"]
+    assert counters["sent"] == 1
+    assert counters["skip:duplicate_sender"] == 1
+
+
+@pytest.mark.asyncio
+async def test_engine_diagnostics_merges_manager_counters() -> None:
+    manager, _ = build_manager()
+    accounts = FakeEngineAccounts()
+    accounts.docs["acc_1"] = {"_id": "acc_1", "enabled": True}
+    runtime = FakeRuntime()
+    accounts._runtimes["acc_1"] = runtime
+
+    engine = ReactionEngine(manager, accounts)  # type: ignore[arg-type]
+    await engine.refresh()
+    handler = runtime.client.handlers[0]
+
+    await handler(
+        SimpleNamespace(
+            is_private=False,
+            chat_id=-1001234567890,
+            message=SimpleNamespace(id=1, sender_id=555),
+            sender=types.User(id=555, bot=False),
+            chat=None,
+            input_chat=None,
+        )
+    )
+    # The engine dispatches the reaction as a background task that includes a
+    # small jitter sleep, so give it a moment to drain.
+    await asyncio.sleep(0.7)
+
+    assert manager.diag.snapshot()["counters"]["sent"] == 1
+    diagnostics = engine.diagnostics()
+    assert diagnostics["handlers"] == 1
+    assert diagnostics["counters"]["seen"] == 1
+    assert diagnostics["counters"]["queued"] == 1
+    assert diagnostics["counters"]["sent"] == 1

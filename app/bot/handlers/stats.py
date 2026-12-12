@@ -17,5 +17,10 @@ router = Router(name="stats")
 async def show_stats(callback: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
     await state.clear()
     stats = await ctx.stats.dashboard(int(callback.from_user.id))
-    await edit_or_send(callback.message, texts.stats_text(stats), keyboards.stats_menu())
+    diagnostics = ctx.engine.diagnostics()
+    await edit_or_send(
+        callback.message,
+        texts.stats_text(stats, diagnostics),
+        keyboards.stats_menu(),
+    )
     await safe_answer(callback)

@@ -449,6 +449,24 @@ class ReactionHistoryRepo:
         )
         return [doc async for doc in cursor]
 
+    async def failure_reasons(self, owner_id: int, limit: int = 6) -> List[Dict[str, Any]]:
+        """Group failed reactions by error so the dashboard can explain them."""
+        cursor = self._col.aggregate(
+            [
+                {"$match": {"owner_id": int(owner_id), "status": "failed"}},
+                {"$group": {"_id": "$error", "count": {"$sum": 1}}},
+                {"$sort": {"count": -1}},
+                {"$limit": max(1, int(limit))},
+            ]
+        )
+        return [
+            {
+                "error": str(doc.get("_id") or "unknown"),
+                "count": int(doc.get("count") or 0),
+            }
+            async for doc in cursor
+        ]
+
     async def stats(self, owner_id: int) -> Dict[str, int]:
         now = utcnow()
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()

@@ -121,6 +121,31 @@ def default_settings(group_id: str) -> Dict[str, Any]:
     }
 
 
+class ReactionDiagnostics:
+    """Cheap in-memory counters that explain the reaction pipeline.
+
+    Every counter resets when the process restarts.  They exist so the
+    Statistics screen can show, live, how many messages reached the engine, how
+    many were dropped by each filter and how many reactions Telegram actually
+    accepted.  Without this the pipeline is completely invisible and "reactions
+    are not working" cannot be told apart from "no messages arrived".
+    """
+
+    def __init__(self) -> None:
+        self._started = time.monotonic()
+        self._counters: Dict[str, int] = {}
+
+    @property
+    def uptime(self) -> float:
+        return time.monotonic() - self._started
+
+    def bump(self, key: str, amount: int = 1) -> None:
+        self._counters[key] = self._counters.get(key, 0) + int(amount)
+
+    def snapshot(self) -> Dict[str, Any]:
+        return {"uptime": self.uptime, "counters": dict(self._counters)}
+
+
 def message_link(chat_id: int, message_id: int, username: Optional[str] = None) -> str:
     """Build a t.me link for a group/channel message.
 
@@ -147,6 +172,7 @@ class ReactionManager:
     def __init__(self, repos: Repositories, accounts: AccountManager) -> None:
         self._repos = repos
         self._accounts = accounts
+        self.diag = ReactionDiagnostics()
         # Per-account rate limiting plus per-chat "one reaction per sender per
         # cycle" tracking.  A burst of 3 reactions is allowed immediately, then
         # each account settles at one reaction per 2.0 seconds (30/minute),
@@ -342,6 +368,7 @@ class ReactionManager:
         # No manual group registration or account assignment is required.
         account = await self._get_account_cached(account_id)
         if account is None or not account.get("enabled", True):
+            self.diag.bump("skip:account")
             return False
         owner_id = int(account["owner_id"])
 
@@ -354,6 +381,7 @@ class ReactionManager:
 
             cooldown = self._cooldown_until.get(account_id, 0.0)
             if now < cooldown:
+                self.diag.bump("skip:cooldown")
                 logger.debug(
                     "account %s cooling down for %.0fs after FloodWait",
                     account_id,
@@ -375,6 +403,7 @@ class ReactionManager:
                 self._cycle_started[cycle_key] = now
             if sender_id is not None:
                 if sender_id in reacted:
+                    self.diag.bump("skip:duplicate_sender")
                     return False
                 if len(reacted) >= self._max_cycle_users:
                     reacted.clear()
@@ -384,12 +413,15 @@ class ReactionManager:
             group_id = str(group["_id"]) if group else str(chat_id)
             settings = await self.settings(owner_id, group_id)
             if not settings.get("enabled", True):
+                self.diag.bump("skip:group_disabled")
                 return False
             if random.random() > float(settings.get("probability", 1.0)):
+                self.diag.bump("skip:probability")
                 return False
 
             client = self._accounts.get_runtime(account_id)
             if client is None:
+                self.diag.bump("skip:no_client")
                 return False
 
             # Prefer the live event peer, but fall back to the peer stored during
@@ -440,6 +472,7 @@ class ReactionManager:
                     self._max_flood_wait,
                 )
                 self._cooldown_until[account_id] = time.monotonic() + wait
+                self.diag.bump("floodwait")
                 self._record(
                     owner_id,
                     account_id,
@@ -459,6 +492,7 @@ class ReactionManager:
             except Exception as exc:  # noqa: BLE001
                 if sender_id is not None:
                     reacted.discard(sender_id)
+                self.diag.bump("failed")
                 self._record(
                     owner_id,
                     account_id,
@@ -471,6 +505,7 @@ class ReactionManager:
                 )
                 return False
 
+            self.diag.bump("sent")
             self._record(
                 owner_id,
                 account_id,
@@ -582,6 +617,7 @@ class ReactionEngine:
     def __init__(self, manager: ReactionManager, accounts: AccountManager) -> None:
         self._manager = manager
         self._accounts = accounts
+        self.diag = ReactionDiagnostics()
         self._handlers: Dict[str, List[Any]] = {}
         self._handler_clients: Dict[str, Any] = {}
         self._lock = asyncio.Lock()
@@ -597,6 +633,23 @@ class ReactionEngine:
     @property
     def handler_count(self) -> int:
         return len(self._handlers)
+
+    def diagnostics(self) -> Dict[str, Any]:
+        """Merge the engine and manager counters into one snapshot.
+
+        The manager counter object is looked up defensively so test doubles and
+        alternative managers keep working.
+        """
+        merged: Dict[str, int] = {}
+        uptime = self.diag.uptime
+        for source in (self.diag, getattr(self._manager, "diag", None)):
+            if source is None:
+                continue
+            snapshot = source.snapshot()
+            uptime = max(uptime, float(snapshot.get("uptime") or 0.0))
+            for key, value in (snapshot.get("counters") or {}).items():
+                merged[key] = merged.get(key, 0) + int(value)
+        return {"uptime": uptime, "handlers": len(self._handlers), "counters": merged}
 
     async def start(self) -> None:
         await self.refresh()
@@ -657,31 +710,41 @@ class ReactionEngine:
     def _make_handler(self, account_id: str):
         async def handler(event: Any) -> None:
             try:
+                self.diag.bump("seen")
                 # React in every group/channel, public or private.  Skip only
                 # genuine one-to-one private chats.
                 if getattr(event, "is_private", False) is True:
+                    self.diag.bump("skip:private")
                     return
                 # Never react to outgoing messages sent by the userbot itself.
                 if getattr(event, "out", False) is True:
+                    self.diag.bump("skip:outgoing")
                     return
                 chat_id = getattr(event, "chat_id", None)
                 if chat_id is None:
+                    self.diag.bump("skip:no_chat")
                     return
                 message = getattr(event, "message", None)
                 if message is None or not getattr(message, "id", None):
+                    self.diag.bump("skip:no_message")
                     return
                 if getattr(message, "out", False) is True:
+                    self.diag.bump("skip:outgoing")
                     return
                 # Skip service messages (join/leave/pin) and channel posts.
                 if isinstance(message, types.MessageService) or getattr(message, "action", None) is not None:
+                    self.diag.bump("skip:service")
                     return
                 if getattr(message, "post", False):
+                    self.diag.bump("skip:channel_post")
                     return
                 # Skip messages sent via inline bots (e.g. @like, @vote)
                 if getattr(message, "via_bot_id", None) is not None:
+                    self.diag.bump("skip:via_bot")
                     return
                 from_id = getattr(message, "from_id", None)
                 if isinstance(from_id, (types.PeerChannel, types.PeerChat)):
+                    self.diag.bump("skip:anonymous")
                     return
 
                 # Do not react to a large backlog of old messages after a slow
@@ -696,6 +759,7 @@ class ReactionEngine:
                     except (TypeError, ValueError):
                         age = 0.0
                     if age > 300:
+                        self.diag.bump("skip:too_old")
                         return
 
                 sender_id = getattr(event, "sender_id", None)
@@ -704,6 +768,7 @@ class ReactionEngine:
 
                 # Skip known bot/service IDs (Telegram Notifications, GroupAnonymousBot, Channel_Bot)
                 if sender_id in (777000, 1087968824, 136817688):
+                    self.diag.bump("skip:service_sender")
                     return
 
                 # React only to real people.  Bot messages, channel posts and
@@ -717,13 +782,16 @@ class ReactionEngine:
                     if sender_id is not None:
                         self._cache_sender_kind(int(sender_id), human)
                     if not human:
+                        self.diag.bump("skip:not_human")
                         return
                 elif sender_id is not None:
                     uid = int(sender_id)
                     if uid <= 0 or uid in (777000, 1087968824, 136817688):
+                        self.diag.bump("skip:service_sender")
                         return
                     cached = self._sender_human_cache.get(uid)
                     if cached is False:
+                        self.diag.bump("skip:not_human")
                         return
                     if cached is None:
                         get_sender = getattr(event, "get_sender", None)
@@ -736,12 +804,14 @@ class ReactionEngine:
                             human = is_real_user_sender(sender, uid)
                             self._cache_sender_kind(uid, human)
                             if not human:
+                                self.diag.bump("skip:not_human")
                                 return
                         # The entity could not be resolved, but a positive user
                         # id that is not a known service account is a real
                         # person in the vast majority of cases.  React instead
                         # of silently dropping the message.
                 else:
+                    self.diag.bump("skip:no_sender")
                     return
 
                 chat = getattr(event, "chat", None)
@@ -751,6 +821,7 @@ class ReactionEngine:
                 chat_title = (
                     getattr(chat, "title", None) if chat is not None else None
                 )
+                self.diag.bump("queued")
                 task = asyncio.create_task(
                     self._manager.handle_message(
                         account_id,

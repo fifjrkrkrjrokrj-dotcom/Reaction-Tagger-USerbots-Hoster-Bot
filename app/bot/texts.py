@@ -354,7 +354,7 @@ def delay_prompt_text(current: float) -> str:
     )
 
 
-def stats_text(stats: Dict[str, Any]) -> str:
+def stats_text(stats: Dict[str, Any], diagnostics: Optional[Dict[str, Any]] = None) -> str:
     reactions = stats.get("reactions", {})
     logins = stats.get("logins", {})
     activity = stats.get("activity", [])
@@ -369,11 +369,28 @@ def stats_text(stats: Dict[str, Any]) -> str:
         f"🎯 Reactions: <b>{reactions.get('total', 0)}</b> total · "
         f"{reactions.get('today', 0)} today",
         f"✅ Sent: {reactions.get('sent', 0)} · ❌ Failed: {reactions.get('failed', 0)}",
-        "",
-        f"🔐 Logins: {logins.get('success', 0)} success · {logins.get('failed', 0)} failed",
-        f"🕒 Last successful login: {_h(logins.get('last_success') or 'never')}",
-        f"⏱ Uptime: {_h(stats.get('uptime'))}",
     ]
+
+    failures = stats.get("reaction_failures") or []
+    if failures:
+        lines.append("")
+        lines.append("⚠️ <b>Why reactions failed</b>")
+        for item in failures[:6]:
+            lines.append(
+                f"• {_h(item.get('error'))} × {int(item.get('count') or 0)}"
+            )
+
+    lines.append("")
+    if diagnostics:
+        lines.extend(_diagnostics_lines(diagnostics))
+
+    lines.extend(
+        [
+            f"🔐 Logins: {logins.get('success', 0)} success · {logins.get('failed', 0)} failed",
+            f"🕒 Last successful login: {_h(logins.get('last_success') or 'never')}",
+            f"⏱ Uptime: {_h(stats.get('uptime'))}",
+        ]
+    )
     if activity:
         lines.append("")
         lines.append("📝 <b>Recent activity</b>")
@@ -382,6 +399,54 @@ def stats_text(stats: Dict[str, Any]) -> str:
                 f"• {_h(entry.get('created_at'))} — {_h(entry.get('action'))}"
             )
     return "\n".join(lines)
+
+
+# Friendly labels for every reaction-pipeline counter, in display order.
+_DIAG_LABELS = {
+    "seen": "Messages received",
+    "queued": "Matched messages",
+    "sent": "Reactions sent",
+    "failed": "Telegram rejected",
+    "floodwait": "FloodWait pauses",
+    "skip:too_old": "Skipped · too old",
+    "skip:duplicate_sender": "Skipped · same sender",
+    "skip:cooldown": "Skipped · account cooling",
+    "skip:account": "Skipped · account off",
+    "skip:no_client": "Skipped · not connected",
+    "skip:group_disabled": "Skipped · group disabled",
+    "skip:probability": "Skipped · probability",
+    "skip:channel_post": "Skipped · channel posts",
+    "skip:anonymous": "Skipped · anonymous admin",
+    "skip:not_human": "Skipped · bots",
+    "skip:service": "Skipped · service msgs",
+    "skip:private": "Skipped · private chats",
+    "skip:outgoing": "Skipped · own messages",
+    "skip:no_sender": "Skipped · no sender",
+    "skip:no_chat": "Skipped · no chat",
+    "skip:no_message": "Skipped · empty message",
+    "skip:via_bot": "Skipped · via-bot msgs",
+    "skip:service_sender": "Skipped · service sender",
+}
+
+
+def _diagnostics_lines(diagnostics: Dict[str, Any]) -> List[str]:
+    counters = diagnostics.get("counters") or {}
+    handlers = diagnostics.get("handlers")
+    lines = ["🧪 <b>Live engine</b> (since restart)"]
+    if handlers is not None:
+        lines.append(f"• Active handlers: <b>{int(handlers)}</b>")
+    shown = 0
+    for key, label in _DIAG_LABELS.items():
+        value = int(counters.get(key) or 0)
+        if value <= 0:
+            continue
+        lines.append(f"• {label}: <b>{value}</b>")
+        shown += 1
+        if shown >= 14:
+            break
+    if shown == 0:
+        lines.append("• No messages processed yet.")
+    return lines
 
 
 def db_status_text(

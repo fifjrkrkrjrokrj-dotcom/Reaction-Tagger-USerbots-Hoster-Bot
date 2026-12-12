@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from telethon import TelegramClient, utils
 from telethon.errors import FloodWaitError, ReactionInvalidError
@@ -191,38 +191,52 @@ class TelethonAccountClient:
             "is_megagroup": bool(getattr(entity, "megagroup", False)),
         }
 
+    async def iter_chat_dialogs(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """List every group/channel this account can see.
+
+        ``iter_dialogs`` without a ``folder`` argument walks the main list, all
+        custom folders and the archived list, so groups that live inside folders
+        or were archived are included too.  Only groups, supergroups and
+        channels are returned; private user chats are skipped because reactions
+        never target them.
+        """
+        results: List[Dict[str, Any]] = []
+        async for dialog in self.client.iter_dialogs(limit=limit):
+            entity = getattr(dialog, "entity", None)
+            if not isinstance(entity, (types.Channel, types.Chat)):
+                continue
+            title = getattr(dialog, "name", None) or getattr(entity, "title", None)
+            results.append(
+                {
+                    "chat_id": int(utils.get_peer_id(entity)),
+                    "title": str(title or "Untitled chat"),
+                    "username": getattr(entity, "username", None),
+                    "peer": peer_to_document(entity),
+                    "is_channel": isinstance(entity, types.Channel),
+                    "is_megagroup": bool(getattr(entity, "megagroup", False)),
+                }
+            )
+        return results
+
     async def log_to_saved(self, text: str) -> None:
         """Write a log entry to this account's own Saved Messages chat."""
         await self.client.send_message("me", text, link_preview=False)
 
-    async def send_reaction(
-        self,
-        peer: Any,
-        chat_id: int,
-        message_id: int,
-        emoji: str,
+    async def _send_reaction_once(
+        self, input_peer: Any, message_id: int, emoji: str
     ) -> None:
-        if isinstance(peer, dict):
-            input_peer = build_input_peer(peer)
-        elif peer is not None:
-            input_peer = peer
-        else:
-            input_peer = None
-        if input_peer is None:
-            input_peer = await self._resolve_input_peer(int(chat_id))
-
-        target_emoji = str(emoji)
         try:
             await self.client(
                 SendReactionRequest(
                     peer=input_peer,
                     msg_id=int(message_id),
-                    reaction=[ReactionEmoji(emoticon=target_emoji)],
+                    reaction=[ReactionEmoji(emoticon=emoji)],
                 )
             )
         except ReactionInvalidError:
-            # If the specific emoji is not allowed in this group, try the universal 👍 fallback once.
-            if target_emoji != "👍":
+            # If the specific emoji is not allowed in this group, try the
+            # universal 👍 fallback once.
+            if emoji != "👍":
                 await self.client(
                     SendReactionRequest(
                         peer=input_peer,
@@ -232,6 +246,40 @@ class TelethonAccountClient:
                 )
             else:
                 raise
+
+    async def send_reaction(
+        self,
+        peer: Any,
+        chat_id: int,
+        message_id: int,
+        emoji: str,
+    ) -> None:
+        target_emoji = str(emoji)
+
+        # A stored peer (from a group sync) carries an ``access_hash`` that a
+        # *different* account captured.  Telegram access hashes are per-account,
+        # so that peer may be rejected.  Try it first (it is correct when it
+        # belongs to this account) and fall back to a freshly resolved peer.
+        stored_peer: Optional[Any] = None
+        if isinstance(peer, dict):
+            stored_peer = build_input_peer(peer)
+        elif peer is not None:
+            stored_peer = peer
+
+        if stored_peer is not None:
+            try:
+                await self._send_reaction_once(stored_peer, int(message_id), target_emoji)
+                return
+            except FloodWaitError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - retry with a resolved peer
+                logger.debug(
+                    "stored peer rejected (%s); resolving a fresh peer",
+                    type(exc).__name__,
+                )
+
+        input_peer = await self._resolve_input_peer(int(chat_id))
+        await self._send_reaction_once(input_peer, int(message_id), target_emoji)
 
     async def latest_message_id(
         self, peer: Optional[Dict[str, Any]], chat_id: int

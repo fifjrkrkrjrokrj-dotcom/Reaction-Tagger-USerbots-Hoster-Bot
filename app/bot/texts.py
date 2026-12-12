@@ -217,18 +217,42 @@ def groups_text(groups: Iterable[Dict[str, Any]]) -> str:
         return (
             "👥 <b>GROUPS</b>\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
-            "No groups are configured yet.\n\n"
-            "Add a group with an online account first."
+            "No groups are imported yet.\n\n"
+            "Press <b>SYNC GROUPS FROM ACCOUNTS</b> to fetch every group and "
+            "channel your accounts can see — including chats inside folders and "
+            "archived chats. You can also add a single group manually."
         )
-    lines = ["👥 <b>GROUPS</b>", "━━━━━━━━━━━━━━━━━━", ""]
-    for group in groups[:30]:
-        username = f" · @{_h(group.get('username'))}" if group.get("username") else ""
-        lines.append(f"• <b>{_h(group.get('title'))}</b>{username}")
-    if len(groups) > 30:
-        lines.append(f"… and {len(groups) - 30} more")
-    lines.append("")
-    lines.append("Select a group to manage accounts and reactions.")
-    return "\n".join(lines)
+    return (
+        "👥 <b>GROUPS</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"Imported groups: <b>{len(groups)}</b>\n\n"
+        "Select a group to manage accounts and reactions, or press "
+        "<b>SYNC GROUPS FROM ACCOUNTS</b> to refresh the list from Telegram."
+    )
+
+
+def sync_result_text(totals: Dict[str, Any], groups_total: int) -> str:
+    return (
+        "🔄 <b>GROUPS SYNCED</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"Accounts scanned: <b>{int(totals.get('accounts', 0))}</b>\n"
+        f"Chats discovered: <b>{int(totals.get('discovered', 0))}</b>\n"
+        f"New groups added: <b>{int(totals.get('added', 0))}</b>\n"
+        f"Already known: <b>{int(totals.get('updated', 0))}</b>\n"
+        f"Total groups now: <b>{int(groups_total)}</b>\n\n"
+        "Reactions now cover every chat these accounts can see, including "
+        "folders and archived chats."
+    )
+
+
+def sync_running_text() -> str:
+    return (
+        "🔄 <b>SYNCING GROUPS</b>\n\n"
+        "Fetching every group and channel from your online accounts "
+        "(folders and archived chats included).\n\n"
+        "This can take a little while when you have many accounts. I will send "
+        "another message when it is done."
+    )
 
 
 def group_detail_text(
@@ -275,7 +299,9 @@ def reactions_text(groups: Iterable[Dict[str, Any]]) -> str:
         return (
             "🎯 <b>REACTIONS</b>\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
-            "Add a group first, then configure its reactions."
+            "No groups are imported yet.\n\n"
+            "Open <b>GROUPS → SYNC GROUPS FROM ACCOUNTS</b> first, then come "
+            "back here to tune per-group reactions."
         )
     return (
         "🎯 <b>REACTION SETTINGS</b>\n"

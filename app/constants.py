@@ -97,5 +97,10 @@ BACKUP_COLLECTIONS = (
 
 DEFAULT_REACTION_EMOJIS = ("👍", "❤️", "🔥", "😂", "🎉")
 
+# Groups/reactions menus page size.  A synced account can expose hundreds of
+# chats and Telegram rejects keyboards with too many buttons, so both menus are
+# paginated instead of listing every group at once.
+GROUP_PAGE_SIZE = 12
+
 MAX_ACCOUNT_LABEL_DIGITS = 2
 ACCOUNT_LABEL_PREFIX = "Account "

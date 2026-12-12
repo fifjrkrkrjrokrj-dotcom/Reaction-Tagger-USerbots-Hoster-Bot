@@ -89,6 +89,84 @@ class GroupManager:
     async def list(self, owner_id: int) -> List[Dict[str, Any]]:
         return await self._repos.groups.list(owner_id)
 
+    async def sync_dialogs(
+        self,
+        owner_id: int,
+        *,
+        account_id: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> Dict[str, int]:
+        """Import every group/channel one account can see.
+
+        This is the "add all groups" action: it walks the account's dialog list
+        (main list, custom folders and archived chats) and upserts each
+        group/supergroup/channel together with the ``access_hash`` peer needed
+        to react reliably.  The discovering account is assigned to every group
+        so the manual Groups screen reflects real coverage instead of an empty
+        placeholder.
+        """
+        account = await self._pick_account(owner_id, account_id)
+        account_id = str(account["_id"])
+        client = self._accounts.get_runtime(account_id)
+        if client is None:
+            raise GroupError("The selected account is not connected right now.")
+
+        try:
+            dialogs = await client.iter_chat_dialogs(limit=limit)
+        except Exception as exc:  # noqa: BLE001 - Telegram/network errors
+            logger.warning(
+                "dialog sync failed for account %s: %s", account_id, type(exc).__name__
+            )
+            raise GroupError(
+                "Could not fetch this account's groups from Telegram. Try again."
+            ) from exc
+
+        added = 0
+        updated = 0
+        for item in dialogs:
+            chat_id = int(item["chat_id"])
+            existing = await self._repos.groups.get_by_chat(owner_id, chat_id)
+            group = await self._repos.groups.upsert(
+                owner_id,
+                chat_id,
+                title=item["title"],
+                username=item.get("username"),
+                added_by_account=account_id,
+                peer=item.get("peer"),
+            )
+            await self._repos.assignments.assign(owner_id, account_id, group["_id"])
+            if existing is None:
+                added += 1
+            else:
+                updated += 1
+
+        await self._log(
+            owner_id,
+            "groups_synced",
+            f"{account.get('label')}: {len(dialogs)} chat(s)",
+            {"account_id": account_id, "discovered": len(dialogs), "added": added},
+        )
+        return {"discovered": len(dialogs), "added": added, "updated": updated}
+
+    async def sync_all_accounts(self, owner_id: int) -> Dict[str, int]:
+        """Run :meth:`sync_dialogs` for every online account, one at a time."""
+        accounts = await self._repos.accounts.list(owner_id)
+        totals = {"accounts": 0, "discovered": 0, "added": 0, "updated": 0}
+        for account in accounts:
+            account_id = str(account["_id"])
+            if self._accounts.get_runtime(account_id) is None:
+                continue
+            try:
+                result = await self.sync_dialogs(owner_id, account_id=account_id)
+            except GroupError as exc:
+                logger.warning("sync skipped for account %s: %s", account_id, exc)
+                continue
+            totals["accounts"] += 1
+            totals["discovered"] += result["discovered"]
+            totals["added"] += result["added"]
+            totals["updated"] += result["updated"]
+        return totals
+
     async def get(self, owner_id: int, group_id: str) -> Optional[Dict[str, Any]]:
         return await self._repos.groups.get(owner_id, group_id)
 

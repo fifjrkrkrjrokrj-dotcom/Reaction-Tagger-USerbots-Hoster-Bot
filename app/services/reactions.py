@@ -162,7 +162,9 @@ class ReactionManager:
         self._cache_ttl = 30.0
         self._account_cache: dict[str, tuple[float, Optional[Dict[str, Any]]]] = {}
         self._settings_cache: dict[tuple[int, str], tuple[float, Dict[str, Any]]] = {}
-        self._group_cache: dict[tuple[int, int], tuple[float, Optional[str]]] = {}
+        self._group_cache: dict[
+            tuple[int, int], tuple[float, Optional[Dict[str, Any]]]
+        ] = {}
         self._reacted_users: dict[str, set[int]] = {}
         self._cycle_started: dict[str, float] = {}
         self._buckets: dict[str, _TokenBucket] = {}
@@ -179,25 +181,24 @@ class ReactionManager:
         self._account_cache[account_id] = (now, doc)
         return doc
 
-    async def _settings_group_id(self, owner_id: int, chat_id: int) -> str:
-        """Return the reaction-settings key for a chat.
+    async def _group_doc(self, owner_id: int, chat_id: int) -> Optional[Dict[str, Any]]:
+        """Return the stored group document for a chat (cached).
 
         Reaction settings are edited per registered group and stored under the
-        group document id.  Auto-reactions fire for every chat an account can
-        see, so most chats are not registered; those fall back to the numeric
-        chat id and simply use the default settings.  Without this lookup the
-        menu controls (enable/disable, emojis, probability, delay) never reached
-        the live reaction engine.
+        group document id, and the document also carries the ``access_hash``
+        peer that lets a reaction be sent even when the live event could not
+        resolve the entity.  Auto-reactions fire for every chat an account can
+        see, so unregistered chats simply fall back to the numeric chat id and
+        the default settings.
         """
         key = (int(owner_id), int(chat_id))
         now = time.monotonic()
         cached = self._group_cache.get(key)
         if cached is not None and (now - cached[0]) < self._cache_ttl:
-            return cached[1] or str(chat_id)
+            return cached[1]
         doc = await self._repos.groups.get_by_chat(int(owner_id), int(chat_id))
-        group_id = str(doc["_id"]) if doc else None
-        self._group_cache[key] = (now, group_id)
-        return group_id or str(chat_id)
+        self._group_cache[key] = (now, doc)
+        return doc
 
     async def settings(self, owner_id: int, group_id: str) -> Dict[str, Any]:
         key = (int(owner_id), str(group_id))
@@ -379,7 +380,8 @@ class ReactionManager:
                     reacted.clear()
                     self._cycle_started[cycle_key] = now
 
-            group_id = await self._settings_group_id(owner_id, int(chat_id))
+            group = await self._group_doc(owner_id, int(chat_id))
+            group_id = str(group["_id"]) if group else str(chat_id)
             settings = await self.settings(owner_id, group_id)
             if not settings.get("enabled", True):
                 return False
@@ -389,6 +391,13 @@ class ReactionManager:
             client = self._accounts.get_runtime(account_id)
             if client is None:
                 return False
+
+            # Prefer the live event peer, but fall back to the peer stored during
+            # a group sync.  That cached ``access_hash`` makes the reaction go
+            # through even when the client could not resolve the entity itself
+            # (cold cache, archived chat, freshly joined supergroup).
+            if peer is None and group is not None:
+                peer = group.get("peer")
 
             # Per-account token bucket: the first few reactions are immediate,
             # then the account settles into a steady rate.  Holding the account

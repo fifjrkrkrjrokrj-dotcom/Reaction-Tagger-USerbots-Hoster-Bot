@@ -7,11 +7,32 @@ from typing import Any, Dict, Iterable, List
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from app.constants import AccountStatus
+from app.constants import GROUP_PAGE_SIZE, AccountStatus
 
 
 def _button(text: str, callback: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=callback)
+
+
+def _paginate(total: int, page: int) -> tuple[int, int]:
+    """Clamp ``page`` and return ``(page, page_count)`` for a list of ``total``."""
+    page_count = max(1, (total + GROUP_PAGE_SIZE - 1) // GROUP_PAGE_SIZE)
+    page = max(0, min(int(page), page_count - 1))
+    return page, page_count
+
+
+def _pager_row(
+    builder: InlineKeyboardBuilder, prefix: str, page: int, page_count: int
+) -> None:
+    if page_count <= 1:
+        return
+    row: List[InlineKeyboardButton] = []
+    if page > 0:
+        row.append(_button("⬅️ PREV", f"{prefix}:page:{page - 1}"))
+    row.append(_button(f"{page + 1}/{page_count}", f"{prefix}:noop"))
+    if page + 1 < page_count:
+        row.append(_button("NEXT ➡️", f"{prefix}:page:{page + 1}"))
+    builder.row(*row)
 
 
 def main_menu() -> InlineKeyboardMarkup:
@@ -114,11 +135,16 @@ def upload_prompt(kind: str) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def groups_menu(groups: Iterable[Dict[str, Any]]) -> InlineKeyboardMarkup:
+def groups_menu(groups: Iterable[Dict[str, Any]], page: int = 0) -> InlineKeyboardMarkup:
+    groups = list(groups)
+    page, page_count = _paginate(len(groups), page)
+    start = page * GROUP_PAGE_SIZE
     builder = InlineKeyboardBuilder()
-    for group in groups:
+    for group in groups[start : start + GROUP_PAGE_SIZE]:
         title = str(group.get("title") or "Group")[:48]
         builder.row(_button(f"👥 {title}", f"grp:view:{group['_id']}"))
+    _pager_row(builder, "grp", page, page_count)
+    builder.row(_button("🔄 SYNC GROUPS FROM ACCOUNTS", "grp:sync"))
     builder.row(_button("➕ ADD GROUP", "grp:add"))
     builder.row(_button("⬅️ MAIN MENU", "menu:home"))
     return builder.as_markup()
@@ -139,15 +165,23 @@ def group_add_prompt() -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def reactions_menu(groups: Iterable[Dict[str, Any]], settings: Dict[str, Dict[str, Any]]) -> InlineKeyboardMarkup:
+def reactions_menu(
+    groups: Iterable[Dict[str, Any]],
+    settings: Dict[str, Dict[str, Any]],
+    page: int = 0,
+) -> InlineKeyboardMarkup:
+    groups = list(groups)
+    page, page_count = _paginate(len(groups), page)
+    start = page * GROUP_PAGE_SIZE
     builder = InlineKeyboardBuilder()
-    for group in groups:
+    for group in groups[start : start + GROUP_PAGE_SIZE]:
         group_id = str(group["_id"])
         setting = settings.get(group_id, {})
         enabled = setting.get("enabled", True)
         mark = "🟢" if enabled else "⚪"
         title = str(group.get("title") or "Group")[:46]
         builder.row(_button(f"{mark} {title}", f"rxn:view:{group_id}"))
+    _pager_row(builder, "rxn", page, page_count)
     builder.row(_button("⬅️ MAIN MENU", "menu:home"))
     return builder.as_markup()
 

@@ -40,9 +40,7 @@ async def _settings_view(
     )
 
 
-@router.callback_query(F.data == "menu:reactions")
-async def show_reactions(callback: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
-    await state.clear()
+async def render_reactions(callback: CallbackQuery, ctx: AppContext, page: int = 0) -> None:
     owner_id = int(callback.from_user.id)
     groups = await ctx.groups.list(owner_id)
     settings: Dict[str, Dict[str, Any]] = {}
@@ -53,8 +51,29 @@ async def show_reactions(callback: CallbackQuery, state: FSMContext, ctx: AppCon
     await edit_or_send(
         callback.message,
         texts.reactions_text(groups),
-        keyboards.reactions_menu(groups, settings),
+        keyboards.reactions_menu(groups, settings, page),
     )
+
+
+@router.callback_query(F.data == "menu:reactions")
+async def show_reactions(callback: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    await state.clear()
+    await render_reactions(callback, ctx, 0)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("rxn:page:"))
+async def page_reactions(callback: CallbackQuery, ctx: AppContext) -> None:
+    try:
+        page = int(callback.data.split(":", 2)[2])
+    except (IndexError, ValueError):
+        page = 0
+    await render_reactions(callback, ctx, page)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data == "rxn:noop")
+async def noop_reactions(callback: CallbackQuery) -> None:
     await safe_answer(callback)
 
 

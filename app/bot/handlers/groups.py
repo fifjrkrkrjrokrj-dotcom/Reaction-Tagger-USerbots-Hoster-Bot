@@ -42,14 +42,63 @@ async def group_view(
     )
 
 
-@router.callback_query(F.data == "menu:groups")
-async def show_groups(callback: CallbackQuery, ctx: AppContext) -> None:
+async def render_groups(callback: CallbackQuery, ctx: AppContext, page: int = 0) -> None:
     owner_id = int(callback.from_user.id)
     groups = await ctx.groups.list(owner_id)
     await edit_or_send(
-        callback.message, texts.groups_text(groups), keyboards.groups_menu(groups)
+        callback.message,
+        texts.groups_text(groups),
+        keyboards.groups_menu(groups, page),
     )
+
+
+@router.callback_query(F.data == "menu:groups")
+async def show_groups(callback: CallbackQuery, ctx: AppContext) -> None:
+    await render_groups(callback, ctx, 0)
     await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("grp:page:"))
+async def page_groups(callback: CallbackQuery, ctx: AppContext) -> None:
+    try:
+        page = int(callback.data.split(":", 2)[2])
+    except (IndexError, ValueError):
+        page = 0
+    await render_groups(callback, ctx, page)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data == "grp:noop")
+async def noop_groups(callback: CallbackQuery) -> None:
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data == "grp:sync")
+async def sync_groups(callback: CallbackQuery, state: FSMContext, ctx: AppContext) -> None:
+    await state.clear()
+    owner_id = int(callback.from_user.id)
+    await edit_or_send(callback.message, texts.sync_running_text(), None)
+    await safe_answer(callback, "Sync started…")
+    try:
+        totals = await ctx.groups.sync_all_accounts(owner_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("group sync failed: %s", type(exc).__name__)
+        groups = await ctx.groups.list(owner_id)
+        await send_error(
+            callback.message,
+            "Sync failed",
+            "Could not fetch groups from Telegram. Make sure your accounts are "
+            "online and try again.",
+            keyboards.groups_menu(groups),
+        )
+        return
+    await refresh_engine(ctx)
+    groups = await ctx.groups.list(owner_id)
+    await edit_or_send(
+        callback.message,
+        texts.sync_result_text(totals, len(groups)),
+        keyboards.groups_menu(groups),
+    )
 
 
 @router.callback_query(F.data == "grp:add")

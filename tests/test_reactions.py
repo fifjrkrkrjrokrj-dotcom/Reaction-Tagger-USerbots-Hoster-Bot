@@ -62,13 +62,19 @@ class FakeAccounts:
 
 
 class FakeGroups:
+    def __init__(self, doc: Optional[Dict[str, Any]] = None) -> None:
+        self.doc = doc
+
     async def get_by_chat(self, owner_id: int, chat_id: int):
-        return None
+        return self.doc
 
 
 class FakeReactionSettings:
+    def __init__(self, docs: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
+        self.docs = docs or {}
+
     async def get(self, owner_id: int, group_id: str):
-        return None
+        return self.docs.get(str(group_id))
 
 
 class FakeReactionHistory:
@@ -404,3 +410,44 @@ async def test_saved_log_floodwait_does_not_pause_reactions() -> None:
     )
     assert ok is True
     assert "acc_1" not in manager._cooldown_until
+
+
+@pytest.mark.asyncio
+async def test_group_peer_is_used_when_event_peer_is_missing() -> None:
+    manager, repos = build_manager()
+    client = repos.accounts.client
+    stored_peer = {"type": "channel", "id": 1234567890, "access_hash": 777}
+    repos.groups.doc = {
+        "_id": "group_1",
+        "chat_id": -1001234567890,
+        "peer": stored_peer,
+    }
+
+    ok = await manager.handle_message(
+        "acc_1", -1001234567890, 9, None, 555, None, None
+    )
+
+    assert ok is True
+    assert client.reactions[0]["peer"] == stored_peer
+
+
+@pytest.mark.asyncio
+async def test_group_settings_are_read_by_group_document_id() -> None:
+    manager, repos = build_manager()
+    client = repos.accounts.client
+    repos.groups.doc = {"_id": "group_1", "chat_id": -1001234567890, "peer": None}
+    repos.reaction_settings.docs["group_1"] = {
+        "_id": "set_1",
+        "group_id": "group_1",
+        "emojis": ["🔥"],
+        "probability": 1.0,
+        "delay_seconds": 0.0,
+        "enabled": False,
+    }
+
+    ok = await manager.handle_message(
+        "acc_1", -1001234567890, 9, None, 555, None, None
+    )
+
+    assert ok is False
+    assert client.reactions == []
